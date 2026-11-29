@@ -654,15 +654,32 @@ func notReady(ctx context.Context, containers runtime.ContainerStore, id string,
 
 // partial reports what was completed before a failure: nothing is rolled
 // back, and the next up converges from what it observes (ADR 0001 §5).
+// PartialError is a failure after some resources were already handled.
+type PartialError struct {
+	Err  error
+	Done []ResourceReport
+}
+
+func (e *PartialError) Error() string {
+	return e.Err.Error() + "\ncompleted before the failure: " + e.Completed()
+}
+
+func (e *PartialError) Unwrap() error { return e.Err }
+
+// Completed lists the handled resources with their actions: "net created, db kept".
+func (e *PartialError) Completed() string {
+	parts := make([]string, len(e.Done))
+	for i, r := range e.Done {
+		parts[i] = r.Name + " " + string(r.Action)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func partial(err error, done []ResourceReport) error {
 	if len(done) == 0 {
 		return err
 	}
-	parts := make([]string, len(done))
-	for i, r := range done {
-		parts[i] = r.Name + " " + string(r.Action)
-	}
-	err = fmt.Errorf("%w\ncompleted before the failure: %s", err, strings.Join(parts, ", "))
+	err = &PartialError{Err: err, Done: done}
 	if Hint(err) == "" {
 		err = WithHint(err, "run odooboat up again once the cause is fixed")
 	}

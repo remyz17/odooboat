@@ -655,3 +655,17 @@ func TestUpGuardsDataBeforePulling(t *testing.T) {
 		t.Fatalf("err = %v, pulls %d, builds %d, calls %q", err, engine.pulls, engine.builds, engine.calls)
 	}
 }
+
+func TestPartialErrorExposesCompletedResources(t *testing.T) {
+	err := partial(fmt.Errorf("x: %w", context.Canceled), []ResourceReport{{Name: "net", Action: "created"}})
+	var p *PartialError
+	if !errors.As(err, &p) || p.Completed() != "net created" {
+		t.Fatalf("error %#v exposes no completed resources", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Error("the cancellation is lost")
+	}
+	if want := "x: context canceled\ncompleted before the failure: net created"; err.Error() != want {
+		t.Errorf("text = %q, want %q", err.Error(), want)
+	}
+}

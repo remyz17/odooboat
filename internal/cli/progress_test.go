@@ -266,9 +266,20 @@ func TestInterruptedErrorMessage(t *testing.T) {
 	if _, stderr := runCLI(t, Dependencies{}, cancelled(context.Canceled), "stops"); stderr != "error: interrupted\n" {
 		t.Fatalf("bare cancellation: stderr %q", stderr)
 	}
+	// The step lines above already say which step was interrupted.
 	wrapped := fmt.Errorf("pull x: %w", context.Canceled)
-	if _, stderr := runCLI(t, Dependencies{}, cancelled(wrapped), "stops"); stderr != "error: pull x: context canceled\n" {
-		t.Fatalf("wrapped cancellation keeps its context: stderr %q", stderr)
+	if _, stderr := runCLI(t, Dependencies{}, cancelled(wrapped), "stops"); stderr != "error: interrupted\n" {
+		t.Fatalf("wrapped cancellation: stderr %q", stderr)
+	}
+	const hint = "run odooboat up again once the cause is fixed"
+	done := []app.ResourceReport{{Name: "net", Action: "created"}}
+	interrupted := app.WithHint(&app.PartialError{Err: wrapped, Done: done}, hint)
+	if _, stderr := runCLI(t, Dependencies{}, cancelled(interrupted), "stops"); stderr != "error: interrupted\ncompleted before the failure: net created\nhint: "+hint+"\n" {
+		t.Fatalf("partial cancellation: stderr %q", stderr)
+	}
+	failed := app.WithHint(&app.PartialError{Err: errors.New("boom"), Done: done}, hint)
+	if _, stderr := runCLI(t, Dependencies{}, cancelled(failed), "stops"); stderr != "error: boom\ncompleted before the failure: net created\nhint: "+hint+"\n" {
+		t.Fatalf("partial failure: stderr %q", stderr)
 	}
 }
 
