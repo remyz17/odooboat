@@ -1,6 +1,8 @@
 package app
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +25,8 @@ type imageEngine struct {
 	pullable map[string]runtime.ImageInfo
 	builds   int
 	pulls    int
+	// lastContext is the build context the last build read.
+	lastContext []byte
 	// builtIn overrides the engine reported by builds, to exercise delivery.
 	builtIn *runtime.EngineIdentity
 	// layers are reported, started then done, by each pull.
@@ -81,9 +85,11 @@ func (e *imageEngine) TagImage(_ context.Context, source, target string) error {
 }
 
 func (e *imageEngine) BuildImage(ctx context.Context, req runtime.BuildRequest) (runtime.BuiltImage, error) {
-	if _, err := io.ReadAll(req.Context); err != nil {
+	buildContext, err := io.ReadAll(req.Context)
+	if err != nil {
 		return runtime.BuiltImage{}, err
 	}
+	e.lastContext = buildContext
 	if e.buildHook != nil {
 		if err := e.buildHook(ctx, req.Progress); err != nil {
 			return runtime.BuiltImage{}, err
@@ -306,6 +312,65 @@ func TestRuntimeProgressIDsAreScopedToParent(t *testing.T) {
 	}
 	if layers != 2 {
 		t.Fatalf("layer steps = %d, want one per pull", layers)
+	}
+}
+
+// contextFile returns a file of a build context, and whether it is there.
+func contextFile(t *testing.T, buildContext []byte, name string) (string, bool) {
+	t.Helper()
+	tr := tar.NewReader(bytes.NewReader(buildContext))
+	for {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return "", false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Name == name {
+			content, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(content), true
+		}
+	}
+}
+
+func TestBuildEnvironmentInstallsPythonPackages(t *testing.T) {
+	engine := newImageEngine()
+	engine.add(nil, runtime.ImageInfo{ID: localBaseID, Labels: baseLabels("3.12"), Arch: "arm64"})
+	lines := communityLines(t, localBaseID, "community-18.0") +
+		"  pythonPackages: [requests, pandas]\nenvironments:\n  bare:\n    pythonPackages: []\n"
+	service, selector, _ := buildFixture(t, engine, lines)
+	declared, err := build(service, selector, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content, ok := contextFile(t, engine.lastContext, "requirements/declared.txt"); !ok || content != "pandas\nrequests\n" {
+		t.Fatalf("declared.txt = %q (present %v)", content, ok)
+	}
+
+	plainService, plainSelector, _ := buildFixture(t, engine, communityLines(t, localBaseID, "community-18.0"))
+	plain, err := build(plainService, plainSelector, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Identity == declared.Identity {
+		t.Error("declared packages did not change the identity")
+	}
+	if _, ok := contextFile(t, engine.lastContext, "requirements/declared.txt"); ok {
+		t.Error("a project without packages has declared requirements")
+	}
+
+	// An overlay that clears the list gives the image of a project without one.
+	selector.Environment = "bare"
+	bare, err := build(service, selector, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.Identity != plain.Identity {
+		t.Errorf("cleared list identity %s, want %s", bare.Identity, plain.Identity)
 	}
 }
 
