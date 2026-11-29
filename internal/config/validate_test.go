@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -87,6 +88,48 @@ func TestValidateAuthored(t *testing.T) {
 			class:   ErrAuthored,
 			want:    "exactly one of",
 		},
+		{
+			name:    "python package is a pip option",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - --index-url x\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
+			name:    "python package is a direct reference",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - pkg @ https://example.com/pkg.whl\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
+			name:    "python package is a VCS URL",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - git+https://example.com/pkg.git\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
+			name:    "python package has an environment marker",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - \"requests; python_version<'3.11'\"\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
+			name:    "python package is empty",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - \"\"\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
+			name:    "python package holds a newline",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - \"requests\\n--extra-index-url x\"\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
+			name:    "overlay python package is a pip option",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\nenvironments:\n  dev:\n    pythonPackages:\n      - -r /etc/passwd\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
 	}
 
 	for _, tc := range tests {
@@ -102,6 +145,22 @@ func TestValidateAuthored(t *testing.T) {
 				t.Errorf("error %q does not mention %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// Requirements pip accepts and odooboat supports must not be refused.
+func TestValidatePythonPackagesAccepts(t *testing.T) {
+	packages := []string{"requests", "pandas>=2,<3", "requests[socks]", "foo ~= 1.4", "Django===4.2", "a.b_c-d"}
+	project := "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n"
+	for _, p := range packages {
+		project += "    - '" + p + "'\n"
+	}
+	result, err := resolveDocuments(t, project, validUserDocument)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(result.Config.PythonPackages, packages) {
+		t.Errorf("pythonPackages = %q, want %q", result.Config.PythonPackages, packages)
 	}
 }
 

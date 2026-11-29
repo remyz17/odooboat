@@ -37,7 +37,8 @@ var (
 	// A base image is pinned by digest: a tag is never an identity (ADR 0008
 	// §13). A bare image ID designates a local image, for development before
 	// publication and for custom bases built locally (ADR 0008 A3).
-	pinnedImageRe = regexp.MustCompile(`^([a-z0-9][a-z0-9._/:-]*@)?sha256:[0-9a-f]{64}$`)
+	pythonPackageRe = newPythonPackageRe()
+	pinnedImageRe   = regexp.MustCompile(`^([a-z0-9][a-z0-9._/:-]*@)?sha256:[0-9a-f]{64}$`)
 )
 
 const nameRule = `must contain only lowercase letters, digits, ".", "-" and "_"`
@@ -113,6 +114,7 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 	validateConnectionName(c, ref, "project.runtimeConnection", definition.RuntimeConnection)
 	validateAddons(c, ref, "project.addons", definition.Addons, true)
 	validateOdoo(c, ref, "project.odoo", &definition.Odoo)
+	validatePythonPackages(c, ref, "project.pythonPackages", definition.PythonPackages)
 
 	for _, env := range sortedKeys(doc.doc.Environments) {
 		overlay := doc.doc.Environments[env]
@@ -131,8 +133,35 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 		}
 		validateAddons(c, ref, prefix+".addons", overlay.Addons, false)
 		validateOdoo(c, ref, prefix+".odoo", overlay.Odoo)
+		validatePythonPackages(c, ref, prefix+".pythonPackages", overlay.PythonPackages)
 	}
 	return c.err()
+}
+
+// newPythonPackageRe matches the PEP 508 subset odooboat accepts: a name,
+// optional extras, and optional comma-separated version specifiers. Only
+// spaces and tabs separate tokens: a newline would start another line of the
+// requirements file the entry is written to.
+func newPythonPackageRe() *regexp.Regexp {
+	name := `[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?`
+	extras := `\[[ \t]*` + name + `(?:[ \t]*,[ \t]*` + name + `)*[ \t]*\]`
+	spec := `(?:~=|===|==|!=|<=|>=|<|>)[ \t]*[A-Za-z0-9*+!._-]+`
+	return regexp.MustCompile(`^[ \t]*` + name + `[ \t]*(?:` + extras + `)?[ \t]*(?:` + spec + `(?:[ \t]*,[ \t]*` + spec + `)*)?[ \t]*$`)
+}
+
+// validatePythonPackages refuses entries that are not plain requirements, so
+// none can carry a URL, a pip option or an environment marker into the build.
+func validatePythonPackages(c *collector, ref docRef, authored string, packages *[]string) {
+	if packages == nil {
+		return
+	}
+	for _, entry := range *packages {
+		if !pythonPackageRe.MatchString(entry) {
+			c.addField(ErrAuthored, FieldPythonPackages, ref.ref(authored),
+				"python package must be a name with optional extras and version specifiers", entry,
+				"URLs, pip options, and environment markers are not supported")
+		}
+	}
 }
 
 func validateLocalDocument(doc *loaded[LocalDocument]) error {
