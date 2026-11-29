@@ -151,6 +151,7 @@ func buildEnvironment(ctx context.Context, env LockedEnvironment, pull bool, t *
 	spec := envimage.Spec{
 		From: from, BaseID: base.ID, Arch: base.Arch, Series: cfg.OdooVersion, Python: cfg.Python,
 		PostgresClient: cfg.Postgres, Requirements: map[string][]byte{}, Embedded: map[string]envimage.Embedded{},
+		Declared: cfg.PythonPackages,
 	}
 
 	src := cfg.Odoo.Source
