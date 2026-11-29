@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,6 +76,7 @@ func TestIdentityFollowsInputs(t *testing.T) {
 		"embedded source":  func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "c", Dir: "/tmp"}} },
 		"embedded commit":  func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "d", Dir: "/tmp"}} },
 		"embedded git url": func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "h", Commit: "c", Dir: "/tmp"}} },
+		"declared":         func(s *Spec) { s.Declared = []string{"pandas"} },
 	}
 	seen := map[string]string{reference: "reference"}
 	for name, change := range changes {
@@ -99,11 +101,46 @@ func TestIdentityFollowsInputs(t *testing.T) {
 	}
 }
 
+// Declared packages are a set: their order and repetitions are not inputs.
+func TestDeclaredOrderDoesNotChangeIdentity(t *testing.T) {
+	a, b := baseSpec(), baseSpec()
+	a.Declared = []string{"requests", "pandas"}
+	b.Declared = []string{"pandas", "requests", "pandas"}
+	pa, pb := mustPlan(t, a), mustPlan(t, b)
+	if pa.Identity != pb.Identity {
+		t.Error("reordering declared packages changed the identity")
+	}
+	if want := []string{"pandas", "requests"}; !slices.Equal(pa.Inputs.Declared, want) {
+		t.Errorf("Inputs.Declared = %q, want %q", pa.Inputs.Declared, want)
+	}
+}
+
+// No declared packages, whether absent or cleared by an overlay, keep the
+// image of a project that never declared any.
+func TestEmptyDeclaredKeepsRecipe(t *testing.T) {
+	reference := mustPlan(t, baseSpec())
+	for name, declared := range map[string][]string{"nil": nil, "empty": {}} {
+		spec := baseSpec()
+		spec.Declared = declared
+		plan := mustPlan(t, spec)
+		if plan.Identity != reference.Identity || !bytes.Equal(plan.Dockerfile, reference.Dockerfile) {
+			t.Errorf("%s declared list changed the image", name)
+		}
+		if plan.Inputs.Declared == nil || len(plan.Inputs.Declared) != 0 {
+			t.Errorf("%s: Inputs.Declared = %#v, want an empty non-nil list", name, plan.Inputs.Declared)
+		}
+	}
+}
+
 func TestDockerfileGolden(t *testing.T) {
 	for name, spec := range map[string]Spec{"mount": baseSpec(), "embedded": func() Spec {
 		s := baseSpec()
 		s.Requirements[Enterprise] = []byte("x\n")
 		s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "c", Dir: "/c"}, Enterprise: {Git: "g", Commit: "e", Dir: "/e"}}
+		return s
+	}(), "declared": func() Spec {
+		s := baseSpec()
+		s.Declared = []string{"pandas", "requests"}
 		return s
 	}()} {
 		golden := filepath.Join("testdata", name+".Dockerfile")
@@ -168,6 +205,35 @@ func TestWriteContext(t *testing.T) {
 	if _, again := contextEntries(t, plan); !bytes.Equal(first, again) {
 		t.Error("the context is not deterministic")
 	}
+	if entries["requirements/declared.txt"] != nil {
+		t.Error("context has declared requirements that were not given")
+	}
+}
+
+func TestWriteContextDeclared(t *testing.T) {
+	spec := baseSpec()
+	spec.Declared = []string{"requests", "pandas"}
+	var buf bytes.Buffer
+	if err := mustPlan(t, spec).WriteContext(&buf); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&buf)
+	for {
+		header, err := tr.Next()
+		if err != nil {
+			t.Fatalf("context lacks requirements/declared.txt: %v", err)
+		}
+		if header.Name == "requirements/declared.txt" {
+			content, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != "pandas\nrequests\n" {
+				t.Errorf("declared.txt = %q", content)
+			}
+			return
+		}
+	}
 }
 
 func TestMetadata(t *testing.T) {
@@ -181,11 +247,14 @@ func TestMetadata(t *testing.T) {
 
 func TestNewPlanRejects(t *testing.T) {
 	cases := map[string]func(*Spec){
-		"no base":         func(s *Spec) { s.BaseID = "" },
-		"no client":       func(s *Spec) { s.PostgresClient = 0 },
-		"no community":    func(s *Spec) { s.Requirements = map[string][]byte{} },
-		"unknown edition": func(s *Spec) { s.Requirements["themes"] = nil },
-		"embedded no dir": func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "c"}} },
+		"no base":          func(s *Spec) { s.BaseID = "" },
+		"no client":        func(s *Spec) { s.PostgresClient = 0 },
+		"no community":     func(s *Spec) { s.Requirements = map[string][]byte{} },
+		"unknown edition":  func(s *Spec) { s.Requirements["themes"] = nil },
+		"embedded no dir":  func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "c"}} },
+		"declared option":  func(s *Spec) { s.Declared = []string{"-r x"} },
+		"declared newline": func(s *Spec) { s.Declared = []string{"a\nb"} },
+		"declared empty":   func(s *Spec) { s.Declared = []string{""} },
 	}
 	for name, change := range cases {
 		spec := baseSpec()

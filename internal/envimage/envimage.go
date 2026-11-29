@@ -68,6 +68,9 @@ type Spec struct {
 	// Embedded holds the sources copied into the image, per edition; empty in
 	// mount mode.
 	Embedded map[string]Embedded
+	// Declared holds the project's Python requirements, as configured and in
+	// any order. They are resolved together with the editions' requirements.
+	Declared []string
 }
 
 // SourcePin identifies an embedded source in the inputs.
@@ -143,6 +146,10 @@ func NewPlan(spec Spec) (Plan, error) {
 			requirements = append(requirements, edition)
 		}
 	}
+	declaredList := normalizeDeclared(spec.Declared)
+	if len(declaredList) > 0 {
+		requirements = append(requirements, declared)
+	}
 	var embedded []string
 	for _, edition := range editions {
 		if _, ok := spec.Embedded[edition]; ok {
@@ -176,7 +183,7 @@ func NewPlan(spec Spec) (Plan, error) {
 	inputs := Inputs{
 		Schema: Schema, Contract: runtime.ImageContract, Base: spec.BaseID, Arch: spec.Arch,
 		Series: spec.Series, Python: spec.Python, PostgresClient: spec.PostgresClient,
-		Requirements: map[string]string{}, Declared: []string{}, Helper: digest(helper),
+		Requirements: map[string]string{}, Declared: declaredList, Helper: digest(helper),
 		Sources: map[string]SourcePin{}, Recipe: "sha256:" + hex.EncodeToString(recipe.Sum(nil)),
 	}
 	for edition, content := range spec.Requirements {
@@ -190,6 +197,19 @@ func NewPlan(spec Spec) (Plan, error) {
 		return Plan{}, err
 	}
 	return Plan{Spec: spec, Dockerfile: out.Bytes(), Inputs: inputs, Identity: digest(encoded)}, nil
+}
+
+// declared names the requirements file of the declared packages, after the
+// editions' files in the build context and in the Dockerfile.
+const declared = "declared"
+
+// normalizeDeclared sorts declared requirements and drops exact repetitions,
+// so the order they were written in is not an input. It never returns nil.
+func normalizeDeclared(entries []string) []string {
+	if len(entries) == 0 {
+		return []string{}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(entries)))
 }
 
 // pipVersion is the pip that builds missing wheels, as in base images.
@@ -212,6 +232,13 @@ func validate(spec Spec) error {
 	for edition := range spec.Requirements {
 		if !slices.Contains(editions, edition) {
 			problems = append(problems, "unknown edition "+strconv.Quote(edition))
+		}
+	}
+	for _, entry := range spec.Declared {
+		// Each entry becomes one line of a requirements file: it must not be
+		// able to add a pip option or another line.
+		if entry == "" || strings.HasPrefix(strings.TrimLeft(entry, " \t"), "-") || strings.ContainsAny(entry, "\n\r") {
+			problems = append(problems, "invalid declared requirement "+strconv.Quote(entry))
 		}
 	}
 	for edition, source := range spec.Embedded {
@@ -264,6 +291,12 @@ func (p Plan) WriteContext(w io.Writer) error {
 			if err := file("requirements/"+edition+".txt", 0o644, content); err != nil {
 				return err
 			}
+		}
+	}
+	if len(p.Inputs.Declared) > 0 {
+		content := strings.Join(p.Inputs.Declared, "\n") + "\n"
+		if err := file("requirements/"+declared+".txt", 0o644, []byte(content)); err != nil {
+			return err
 		}
 	}
 	for _, edition := range editions {
