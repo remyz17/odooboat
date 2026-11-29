@@ -236,8 +236,9 @@ func validate(spec Spec) error {
 	}
 	for _, entry := range spec.Declared {
 		// Each entry becomes one line of a requirements file: it must not be
-		// able to add a pip option or another line.
-		if entry == "" || strings.HasPrefix(strings.TrimLeft(entry, " \t"), "-") || strings.ContainsAny(entry, "\n\r") {
+		// able to add another line, or a token pip would read as an option.
+		if entry == "" || strings.HasPrefix(strings.TrimLeft(entry, " \t"), "-") || strings.ContainsAny(entry, "\n\r") ||
+			strings.Contains(entry, " -") || strings.Contains(entry, "\t-") {
 			problems = append(problems, "invalid declared requirement "+strconv.Quote(entry))
 		}
 	}

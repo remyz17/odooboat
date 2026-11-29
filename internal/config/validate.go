@@ -145,7 +145,8 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 func newPythonPackageRe() *regexp.Regexp {
 	name := `[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?`
 	extras := `\[[ \t]*` + name + `(?:[ \t]*,[ \t]*` + name + `)*[ \t]*\]`
-	spec := `(?:~=|===|==|!=|<=|>=|<|>)[ \t]*[A-Za-z0-9*+!._-]+`
+	// A version never starts with "-": pip would read that token as an option.
+	spec := `(?:~=|===|==|!=|<=|>=|<|>)[ \t]*[A-Za-z0-9*][A-Za-z0-9*+!._-]*`
 	return regexp.MustCompile(`^[ \t]*` + name + `[ \t]*(?:` + extras + `)?[ \t]*(?:` + spec + `(?:[ \t]*,[ \t]*` + spec + `)*)?[ \t]*$`)
 }
 

@@ -247,14 +247,15 @@ func TestMetadata(t *testing.T) {
 
 func TestNewPlanRejects(t *testing.T) {
 	cases := map[string]func(*Spec){
-		"no base":          func(s *Spec) { s.BaseID = "" },
-		"no client":        func(s *Spec) { s.PostgresClient = 0 },
-		"no community":     func(s *Spec) { s.Requirements = map[string][]byte{} },
-		"unknown edition":  func(s *Spec) { s.Requirements["themes"] = nil },
-		"embedded no dir":  func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "c"}} },
-		"declared option":  func(s *Spec) { s.Declared = []string{"-r x"} },
-		"declared newline": func(s *Spec) { s.Declared = []string{"a\nb"} },
-		"declared empty":   func(s *Spec) { s.Declared = []string{""} },
+		"no base":               func(s *Spec) { s.BaseID = "" },
+		"no client":             func(s *Spec) { s.PostgresClient = 0 },
+		"no community":          func(s *Spec) { s.Requirements = map[string][]byte{} },
+		"unknown edition":       func(s *Spec) { s.Requirements["themes"] = nil },
+		"embedded no dir":       func(s *Spec) { s.Embedded = map[string]Embedded{Community: {Git: "g", Commit: "c"}} },
+		"declared option":       func(s *Spec) { s.Declared = []string{"-r x"} },
+		"declared newline":      func(s *Spec) { s.Declared = []string{"a\nb"} },
+		"declared empty":        func(s *Spec) { s.Declared = []string{""} },
+		"declared inner option": func(s *Spec) { s.Declared = []string{"pandas>= -r x"} },
 	}
 	for name, change := range cases {
 		spec := baseSpec()

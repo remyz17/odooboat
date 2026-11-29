@@ -125,6 +125,12 @@ func TestValidateAuthored(t *testing.T) {
 			want:    "python package",
 		},
 		{
+			name:    "python package version is a pip option",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  pythonPackages:\n    - \"pandas>= -rfoo\"\n",
+			class:   ErrAuthored,
+			want:    "python package",
+		},
+		{
 			name:    "overlay python package is a pip option",
 			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\nenvironments:\n  dev:\n    pythonPackages:\n      - -r /etc/passwd\n",
 			class:   ErrAuthored,
