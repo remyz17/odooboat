@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -104,9 +105,14 @@ func (p *presenter) Flush() {
 // the command's usage text, printed only by plain progress.
 func (p *presenter) Fail(err error, usage string) {
 	message := err.Error()
-	if message == context.Canceled.Error() {
-		// A bare cancellation is the user's interrupt, not a failure to explain.
+	if errors.Is(err, context.Canceled) {
+		// The user's interrupt, not a failure to explain: the step lines
+		// already say where it stopped.
 		message = "interrupted"
+		var partial *app.PartialError
+		if errors.As(err, &partial) && len(partial.Done) > 0 {
+			message += "\ncompleted before the failure: " + partial.Completed()
+		}
 	}
 	p.queue.Post(ui.Record{Time: p.now(), Event: ui.ErrorReport{
 		Code: ErrorCode(err), Message: message, Hint: app.Hint(err), Usage: usage,
