@@ -281,6 +281,12 @@ func TestInterruptedErrorMessage(t *testing.T) {
 	if _, stderr := runCLI(t, Dependencies{}, cancelled(failed), "stops"); stderr != "error: boom\ncompleted before the failure: net created\nhint: "+hint+"\n" {
 		t.Fatalf("partial failure: stderr %q", stderr)
 	}
+	// An error of another class that wraps a cancellation keeps its message:
+	// it says what the interrupt left behind.
+	unconfirmed := fmt.Errorf("%w: %w", app.ErrTerminationUnconfirmed, context.Canceled)
+	if _, stderr := runCLI(t, Dependencies{}, cancelled(unconfirmed), "stops"); stderr != "error: remote command may still be running: context canceled\n" {
+		t.Fatalf("unconfirmed termination: stderr %q", stderr)
+	}
 }
 
 // With 2>&1, a warning echoed on stderr comes before the result, as it did

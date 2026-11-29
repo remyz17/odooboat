@@ -105,9 +105,10 @@ func (p *presenter) Flush() {
 // the command's usage text, printed only by plain progress.
 func (p *presenter) Fail(err error, usage string) {
 	message := err.Error()
-	if errors.Is(err, context.Canceled) {
+	if ErrorCode(err) == "interrupted" {
 		// The user's interrupt, not a failure to explain: the step lines
-		// already say where it stopped.
+		// already say where it stopped. An error of another class that wraps
+		// a cancellation keeps its message, which says what was left behind.
 		message = "interrupted"
 		var partial *app.PartialError
 		if errors.As(err, &partial) && len(partial.Done) > 0 {
