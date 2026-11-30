@@ -39,3 +39,15 @@ func (d dbListText) RenderText(p *ui.Printer) error {
 	p.Rows(rows...)
 	return p.Err()
 }
+
+type dbDropText app.DropDatabaseResult
+
+func (d dbDropText) RenderText(p *ui.Printer) error {
+	p.Headline(d.Name, "dropped", ui.ToneDone)
+	rows := make([][]string, 0, len(d.Removed))
+	for _, kind := range d.Removed {
+		rows = append(rows, []string{string(kind), p.Styled(string(app.ActionRemoved), ui.ToneDone)})
+	}
+	p.Rows(rows...)
+	return p.Err()
+}

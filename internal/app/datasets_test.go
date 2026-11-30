@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -475,4 +478,171 @@ func TestListDatabasesNotRunning(t *testing.T) {
 	if _, err := f.list(); !errors.Is(err, ErrNotRunning) {
 		t.Fatalf("after down = %v, want ErrNotRunning", err)
 	}
+}
+
+// dropper records the confirmation questions and answers with answer.
+type dropper struct {
+	questions []string
+	answer    bool
+	err       error
+}
+
+func (d *dropper) confirm(_ context.Context, question string) (bool, error) {
+	d.questions = append(d.questions, question)
+	return d.answer, d.err
+}
+
+func (f *lifecycleFixture) drop(name string, confirm func(context.Context, string) (bool, error)) (DropDatabaseResult, error) {
+	return f.service.DropDatabase(context.Background(), DropDatabaseRequest{
+		Selector: f.selector, Name: name, Wait: WaitOptions{Policy: WaitFailFast}, Confirm: confirm})
+}
+
+func TestDropDatabase(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fresh := func() *pgFake {
+		fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3"), "ob-test-1": odooDatabase("18.0.1.3")})
+		fake.filestores["demo"], fake.records["demo"] = true, true
+		return fake
+	}
+
+	t.Run("removes the database, filestore and record", func(t *testing.T) {
+		fake, yes := fresh(), &dropper{answer: true}
+		result, err := f.drop("demo", yes.confirm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []ResourceKind{ResourceDatabase, ResourceFilestore, ResourceDatasetRecord}; !slices.Equal(result.Removed, want) {
+			t.Fatalf("removed = %v, want %v", result.Removed, want)
+		}
+		if _, ok := fake.dbs["demo"]; ok || fake.filestores["demo"] || fake.records["demo"] {
+			t.Fatalf("demo left: db %v, filestore %v, record %v", fake.dbs["demo"], fake.filestores["demo"], fake.records["demo"])
+		}
+		if !slices.Equal(yes.questions, []string{`Drop database "demo" and its filestore?`}) {
+			t.Fatalf("questions = %q", yes.questions)
+		}
+	})
+	t.Run("only what exists", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.filestores["gone"] = true
+		result, err := f.drop("gone", (&dropper{answer: true}).confirm)
+		if err != nil || !slices.Equal(result.Removed, []ResourceKind{ResourceFilestore}) {
+			t.Fatalf("drop gone = %v, %v", result.Removed, err)
+		}
+		for _, c := range fake.calls {
+			if strings.Contains(c.script, "DROP DATABASE") {
+				t.Fatal("a missing database was dropped")
+			}
+		}
+	})
+	t.Run("nothing exists", func(t *testing.T) {
+		fresh()
+		ask := &dropper{answer: true}
+		_, err := f.drop("nope", ask.confirm)
+		if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), `has no database "nope"`) || Hint(err) != "odooboat db list" {
+			t.Fatalf("drop nope = %v (hint %q)", err, Hint(err))
+		}
+		if len(ask.questions) != 0 {
+			t.Fatal("asked to drop nothing")
+		}
+	})
+	t.Run("not confirmed", func(t *testing.T) {
+		for name, confirm := range map[string]func(context.Context, string) (bool, error){
+			"declined": (&dropper{answer: false}).confirm, "nil": nil,
+		} {
+			fake := fresh()
+			if _, err := f.drop("demo", confirm); !errors.Is(err, ErrNotConfirmed) {
+				t.Fatalf("%s: err = %v, want ErrNotConfirmed", name, err)
+			}
+			if _, ok := fake.dbs["demo"]; !ok || !fake.filestores["demo"] || !fake.records["demo"] {
+				t.Fatalf("%s: something was removed", name)
+			}
+		}
+	})
+	t.Run("confirmation fails", func(t *testing.T) {
+		fake := fresh()
+		boom := errors.New("boom")
+		if _, err := f.drop("demo", (&dropper{err: boom}).confirm); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+		if _, ok := fake.dbs["demo"]; !ok {
+			t.Fatal("dropped after a failed confirmation")
+		}
+	})
+	t.Run("invalid name", func(t *testing.T) {
+		fake := fresh()
+		if _, err := f.drop("-x", (&dropper{answer: true}).confirm); !errors.Is(err, ErrDatabase) {
+			t.Fatalf("err = %v, want ErrDatabase", err)
+		}
+		if len(fake.calls) != 0 {
+			t.Fatalf("an invalid name reached psql: %+v", fake.calls)
+		}
+	})
+	t.Run("reserved name", func(t *testing.T) {
+		fake := fresh()
+		if _, err := f.drop("ob-test-1", (&dropper{answer: true}).confirm); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fake.dbs["ob-test-1"]; ok {
+			t.Fatal("ob-test-1 not dropped")
+		}
+	})
+	t.Run("drop fails after closing, a second drop finishes", func(t *testing.T) {
+		fake := fresh()
+		fake.failOn = "DROP DATABASE"
+		_, err := f.drop("demo", (&dropper{answer: true}).confirm)
+		if !errors.Is(err, ErrDatabase) {
+			t.Fatalf("err = %v, want ErrDatabase", err)
+		}
+		if d, ok := fake.dbs["demo"]; !ok || d.allowConnections || !fake.filestores["demo"] {
+			t.Fatalf("after a failed DROP: db %+v, filestore %v", d, fake.filestores["demo"])
+		}
+		fake.failOn = ""
+		if _, err := f.drop("demo", (&dropper{answer: true}).confirm); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fake.dbs["demo"]; ok || fake.filestores["demo"] || fake.records["demo"] {
+			t.Fatal("second drop left something")
+		}
+	})
+	t.Run("partial failure", func(t *testing.T) {
+		fake := fresh()
+		fake.failOn = "filestore"
+		_, err := f.drop("demo", (&dropper{answer: true}).confirm)
+		var partial *PartialError
+		if !errors.As(err, &partial) || !strings.Contains(partial.Completed(), "database removed") {
+			t.Fatalf("err = %v, want a PartialError naming the removed database", err)
+		}
+		if _, ok := fake.dbs["demo"]; ok {
+			t.Fatal("the database should be gone")
+		}
+	})
+}
+
+func TestDropDatabaseUnbound(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	before := snapshotState(t, f.root)
+	if _, err := f.drop("demo", (&dropper{answer: true}).confirm); !errors.Is(err, ErrNotRunning) || Hint(err) != "run odooboat up" {
+		t.Fatalf("unbound drop = %v (hint %q), want ErrNotRunning", err, Hint(err))
+	}
+	if after := snapshotState(t, f.root); after != before {
+		t.Fatalf("an unbound drop wrote workspace state:\nbefore %q\nafter  %q", before, after)
+	}
+}
+
+// snapshotState lists the files under root's workspace state directories,
+// with their content.
+func snapshotState(t *testing.T, root string) string {
+	t.Helper()
+	var files []string
+	for _, dir := range []string{filepath.Join(root, ".odooboat"), filepath.Join(root, ".git", "odooboat")} {
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				content, _ := os.ReadFile(p)
+				files = append(files, p+"="+string(content))
+			}
+			return nil
+		})
+	}
+	return strings.Join(files, "\n")
 }

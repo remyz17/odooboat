@@ -33,6 +33,7 @@ var errorClasses = []errorClass{
 	{"not-ready", ExitNotReady, []error{app.ErrNotReady}},
 	{"not-running", ExitNotRunning, []error{app.ErrNotRunning}},
 	{"database", ExitError, []error{app.ErrDatabase}},
+	{"not-confirmed", ExitError, []error{app.ErrNotConfirmed}},
 	{"termination-unconfirmed", ExitError, []error{app.ErrTerminationUnconfirmed}},
 	{"interrupted", ExitError, []error{context.Canceled}},
 }
