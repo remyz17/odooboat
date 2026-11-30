@@ -93,6 +93,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/series"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/series/requirements.txt" \
             "https://raw.githubusercontent.com/odoo/odoo/$revision/requirements.txt"
+          go run ./images/ci extras -series "$series" > "$RUNNER_TEMP/series/extra.txt"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "Odoo $series requirements from $revision" >> "$GITHUB_STEP_SUMMARY"
 

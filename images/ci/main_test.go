@@ -107,3 +107,29 @@ func TestRecordBase(t *testing.T) {
 		t.Fatal("a rejected update changed the file")
 	}
 }
+
+func TestExtras(t *testing.T) {
+	var out bytes.Buffer
+	if err := run([]string{"extras", "-series", "18.0"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "" {
+		t.Fatalf("18.0 extras = %q, want none", out.String())
+	}
+	out.Reset()
+	err := run([]string{"extras", "-series", "15.0"}, nil, &out)
+	if err == nil || !strings.Contains(err.Error(), "not in the matrix") {
+		t.Fatalf("unknown series: err = %v", err)
+	}
+}
+
+func TestWriteExtras(t *testing.T) {
+	var out bytes.Buffer
+	entry := config.SeriesEntry{ExtraPackages: []string{"setuptools<81", "foo[bar]>=1, <2"}}
+	if err := writeExtras(&out, entry); err != nil {
+		t.Fatal(err)
+	}
+	if want := "setuptools<81\nfoo[bar]>=1, <2\n"; out.String() != want {
+		t.Fatalf("extras = %q, want %q", out.String(), want)
+	}
+}

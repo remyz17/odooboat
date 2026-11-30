@@ -9,8 +9,10 @@
 #
 # Build arguments come from images/matrix.yaml through `go run ./images/ci
 # matrix`; do not hard-code series values here. The series requirements are
-# passed as the named build context "series" holding requirements.txt:
+# passed as the named build context "series" holding requirements.txt and
+# extra.txt, the matrix's extraPackages of the series (empty for most series):
 #
+#   go run ./images/ci extras -series 18.0 > <dir with requirements.txt>/extra.txt
 #   docker buildx build images/odoo \
 #     --build-context series=<dir with requirements.txt> \
 #     --build-arg SERIES=18.0 --build-arg PYTHON=3.12 \
@@ -48,6 +50,9 @@ RUN set -eux; \
 # ODOO_REVISION records the Odoo commit they were read from.
 ARG ODOO_REVISION=unknown
 COPY --from=series requirements.txt /opt/odooboat/base/requirements.txt
+# extra.txt lists the matrix's extraPackages of the series, resolved together
+# with its requirements: an extra that contradicts a series pin fails the build.
+COPY --from=series extra.txt /opt/odooboat/base/extra.txt
 RUN printf '%s\n' "$ODOO_REVISION" > /opt/odooboat/base/odoo-revision
 # pip builds a wheelhouse for the selected Python, then uv installs from it
 # without an index. uv rejects some legacy sdists pinned by older series (for
@@ -64,9 +69,9 @@ RUN set -eux; \
     venv=/opt/odooboat/venv/bin/python; \
     pip() { uv tool run --python "$PYTHON" --from "pip==$PIP_VERSION" pip "$@"; }; \
     pip wheel --disable-pip-version-check --build-constraint /tmp/build-constraints.txt --wheel-dir /tmp/wheels \
-        --requirement /opt/odooboat/base/requirements.txt; \
+        --requirement /opt/odooboat/base/requirements.txt --requirement /opt/odooboat/base/extra.txt; \
     uv pip install --python "$venv" --no-index --find-links /tmp/wheels \
-        --requirement /opt/odooboat/base/requirements.txt; \
+        --requirement /opt/odooboat/base/requirements.txt --requirement /opt/odooboat/base/extra.txt; \
     if "$venv" -c 'import reportlab, sys; sys.exit(int(reportlab.Version.split(".")[0]) < 4)'; then \
         pip wheel --disable-pip-version-check --build-constraint /tmp/build-constraints.txt --no-deps --wheel-dir /tmp/wheels "rl-renderPM==$RL_RENDERPM_VERSION"; \
         uv pip install --python "$venv" --no-index --find-links /tmp/wheels "rl-renderPM==$RL_RENDERPM_VERSION"; \
