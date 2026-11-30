@@ -1,0 +1,41 @@
+package cli
+
+import (
+	"github.com/remyz17/odooboat/internal/app"
+	"github.com/remyz17/odooboat/internal/cli/ui"
+)
+
+type dbListText app.DatabaseListResult
+
+// stateWords are the text spellings of dataset states.
+var stateWords = map[app.DatasetState]string{app.DatasetPreparing: "in preparation"}
+
+func (d dbListText) RenderText(p *ui.Printer) error {
+	p.Headline(d.Environment, "databases", ui.ToneNone)
+	if len(d.Databases) == 0 {
+		where := "the database manager at /web/database/manager"
+		if d.URL != "" {
+			where = "the database manager at " + d.URL + "/web/database/manager"
+		}
+		p.Rows([]string{"no databases yet; create one with " + where})
+		return p.Err()
+	}
+	rows := [][]string{{"NAME", "SERIES", "STATE", "DEFAULT"}}
+	for _, db := range d.Databases {
+		series := db.Series
+		if series == "" {
+			series = "—"
+		}
+		state := string(db.State)
+		if word, ok := stateWords[db.State]; ok {
+			state = word
+		}
+		mark := ""
+		if db.Default {
+			mark = "*"
+		}
+		rows = append(rows, []string{db.Name, series, state, mark})
+	}
+	p.Rows(rows...)
+	return p.Err()
+}

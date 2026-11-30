@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/remyz17/odooboat/internal/config"
 	"github.com/remyz17/odooboat/internal/envspec"
 	"github.com/remyz17/odooboat/internal/runtime"
 )
@@ -168,4 +169,57 @@ func (b boundEnvironment) checkSeries(ctx context.Context, db string) error {
 			"choose another database with -d; odooboat does not migrate datasets between series")
 	}
 	return nil
+}
+
+type DatabaseListRequest struct{ Selector Selector }
+
+// DatasetInfo is one database as db list reports it. Series is empty when
+// the database is not Odoo's or refuses connections.
+type DatasetInfo struct {
+	Name    string       `yaml:"name" json:"name"`
+	Series  string       `yaml:"series,omitempty" json:"series,omitempty"`
+	State   DatasetState `yaml:"state" json:"state"`
+	Default bool         `yaml:"default" json:"default"`
+}
+
+type DatabaseListResult struct {
+	Environment string `yaml:"environment" json:"environment"`
+	// URL is the environment's Odoo URL, where its database manager is.
+	URL         string                     `yaml:"url,omitempty" json:"url,omitempty"`
+	Databases   []DatasetInfo              `yaml:"databases" json:"databases"`
+	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
+}
+
+// ListDatabases reports every database of the running environment with
+// its series, state, and whether selection would choose it without -d
+// (ADR 0012 §13). It is read-only and takes no lock.
+func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListRequest) (DatabaseListResult, error) {
+	b, release, err := s.connectBound(ctx, req.Selector)
+	if err != nil {
+		return DatabaseListResult{}, err
+	}
+	defer release()
+	result := DatabaseListResult{Environment: b.cfg.EnvironmentName, Databases: []DatasetInfo{}, Preferences: b.cfg.Preferences}
+	pg, err := b.running(ctx, runtime.RolePostgres)
+	if err != nil {
+		return result, err
+	}
+	if odoo, err := b.container(ctx, runtime.RoleOdoo); err == nil && odoo.State == runtime.ContainerRunning {
+		result.URL = odooURL(odoo)
+	}
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return result, err
+	}
+	chosen, _ := defaultDatabase(b.cfg.Database.Name, dbs)
+	for _, d := range dbs {
+		info := DatasetInfo{Name: d.Name, State: datasetState(d), Default: d.Name == chosen}
+		if d.AllowConnections {
+			if info.Series, err = b.databaseSeries(ctx, pg, d.Name); err != nil {
+				return result, err
+			}
+		}
+		result.Databases = append(result.Databases, info)
+	}
+	return result, nil
 }

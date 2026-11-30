@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -399,5 +400,79 @@ func TestSQLNamesAreVariables(t *testing.T) {
 		if strings.Contains(scripts[0], name) {
 			t.Fatalf("the name %s was spliced into SQL: %q", name, scripts[0])
 		}
+	}
+}
+
+func (f *lifecycleFixture) list() (DatabaseListResult, error) {
+	return f.service.ListDatabases(context.Background(), DatabaseListRequest{Selector: f.selector})
+}
+
+func TestListDatabases(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	first := f.mustUp()
+	staged := plainDatabase()
+	staged.owner = envspec.StagingRole
+	shut := odooDatabase("18.0.1.3")
+	shut.allowConnections = false
+	fake := f.databases(map[string]*fakeDatabase{
+		"demo": odooDatabase("18.0.1.3"), "legacy": odooDatabase("16.0.1.3"), "ob-test-1": odooDatabase("18.0.1.3"),
+		"staged": staged, "shut": shut,
+	})
+
+	result, err := f.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []DatasetInfo{
+		{Name: "demo", Series: "18.0", State: DatasetReady},
+		{Name: "legacy", Series: "16.0", State: DatasetReady},
+		{Name: "ob-test-1", Series: "18.0", State: DatasetThrowaway},
+		{Name: "shut", State: DatasetClosed},
+		{Name: "staged", State: DatasetPreparing},
+	}
+	if !slices.Equal(result.Databases, want) {
+		t.Fatalf("databases = %+v\nwant %+v", result.Databases, want)
+	}
+	if result.Environment != "default" || result.URL != first.URL {
+		t.Fatalf("environment, url = %q, %q", result.Environment, result.URL)
+	}
+	if scripts := fake.scriptsTo("shut"); len(scripts) != 0 {
+		t.Fatalf("a closed database was queried: %q", scripts)
+	}
+
+	f.rewrite("  database:\n    name: legacy\n")
+	result, err = f.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range result.Databases {
+		if d.Default != (d.Name == "legacy") {
+			t.Fatalf("with database.name legacy: %+v", result.Databases)
+		}
+	}
+
+	f.rewrite("")
+	result, err = f.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range result.Databases {
+		if d.Default {
+			t.Fatalf("two ready databases and no configuration marked %q as default", d.Name)
+		}
+	}
+}
+
+func TestListDatabasesNotRunning(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	if _, err := f.list(); !errors.Is(err, ErrNotRunning) || Hint(err) != "run odooboat up" {
+		t.Fatalf("before up = %v (hint %q), want ErrNotRunning", err, Hint(err))
+	}
+	f.mustUp()
+	if _, err := f.service.Down(context.Background(), DownRequest{Selector: f.selector, Wait: WaitOptions{Policy: WaitFailFast}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.list(); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("after down = %v, want ErrNotRunning", err)
 	}
 }
