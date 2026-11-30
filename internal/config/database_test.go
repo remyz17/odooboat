@@ -83,7 +83,7 @@ func TestResolveDatabaseName(t *testing.T) {
 		{name: "local environment overlay wins over everything",
 			project: projectWith("  database:\n    name: demo\n", staging), env: "staging",
 			local: "schema: 1\nproject:\n  database:\n    name: local-db\nenvironments:\n  staging:\n    database:\n      name: local-env-db\n",
-			want: "local-env-db", winner: SourceLocal},
+			want:  "local-env-db", winner: SourceLocal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result, err := resolveWithLocal(t, tc.project, tc.local, tc.env)
