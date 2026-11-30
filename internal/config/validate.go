@@ -115,6 +115,7 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 	validateAddons(c, ref, "project.addons", definition.Addons, true)
 	validateOdoo(c, ref, "project.odoo", &definition.Odoo)
 	validatePythonPackages(c, ref, "project.pythonPackages", definition.PythonPackages)
+	validateDatabase(c, ref, "project.database", definition.Database)
 
 	for _, env := range sortedKeys(doc.doc.Environments) {
 		overlay := doc.doc.Environments[env]
@@ -134,6 +135,7 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 		validateAddons(c, ref, prefix+".addons", overlay.Addons, false)
 		validateOdoo(c, ref, prefix+".odoo", overlay.Odoo)
 		validatePythonPackages(c, ref, prefix+".pythonPackages", overlay.PythonPackages)
+		validateDatabase(c, ref, prefix+".database", overlay.Database)
 	}
 	return c.err()
 }
@@ -180,6 +182,7 @@ func validateLocalDocument(doc *loaded[LocalDocument]) error {
 	if odoo := doc.doc.Project.Odoo; odoo != nil {
 		validateSource(c, ref, "project.odoo.source", odoo.Source)
 	}
+	validateDatabase(c, ref, "project.database", doc.doc.Project.Database)
 
 	for _, env := range sortedKeys(doc.doc.Environments) {
 		overlay := doc.doc.Environments[env]
@@ -200,6 +203,7 @@ func validateLocalDocument(doc *loaded[LocalDocument]) error {
 		if overlay.Odoo != nil {
 			validateSource(c, ref, prefix+".odoo.source", overlay.Odoo.Source)
 		}
+		validateDatabase(c, ref, prefix+".database", overlay.Database)
 	}
 	return c.err()
 }

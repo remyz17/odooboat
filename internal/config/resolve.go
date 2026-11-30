@@ -146,6 +146,20 @@ func resolveSources(sources Sources, patch InvocationPatch) (Result, error) {
 	cfg.AllowUnsupported = toDimensions(allowed.value)
 	cfg.BaseImage = baseImage.value
 
+	database := &scalarBuilder[string]{prov: prov, field: FieldDatabaseName}
+	database.apply(new(string), SourceRef{Kind: SourceDefault, Field: FieldDatabaseName})
+	database.apply(databaseName(project.doc.Project.Database), projectRef.ref("project.database.name"))
+	if envOverlay != nil {
+		database.apply(databaseName(envOverlay.Database), envRef.ref(envPrefix+".database.name"))
+	}
+	if local != nil {
+		database.apply(databaseName(local.doc.Project.Database), localRef.ref("project.database.name"))
+	}
+	if localEnvOverlay != nil {
+		database.apply(databaseName(localEnvOverlay.Database), localRef.ref(envPrefix+".database.name"))
+	}
+	cfg.Database = ResolvedDatabase{Name: database.value}
+
 	cfg.Unsupported = []Dimension{}
 	if seriesKnown {
 		if dims := entry.Unsupported(cfg.Python, cfg.Postgres); dims != nil {
@@ -559,4 +573,12 @@ func joinSorted(set map[string]struct{}) string {
 		out += name
 	}
 	return out
+}
+
+// databaseName is the authored name of a database section, nil when absent.
+func databaseName(settings *DatabaseSettings) *string {
+	if settings == nil {
+		return nil
+	}
+	return settings.Name
 }

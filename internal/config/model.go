@@ -43,6 +43,7 @@ const (
 	FieldBaseImage          FieldPath = "baseImage"
 	FieldOdooCommunity      FieldPath = "odoo.source.community"
 	FieldOdooEnterprise     FieldPath = "odoo.source.enterprise"
+	FieldDatabaseName       FieldPath = "database.name"
 	// FieldUnsupported is derived from the resolved combination, never authored.
 	FieldUnsupported FieldPath = "unsupported"
 )
@@ -102,6 +103,7 @@ type ProjectDefinition struct {
 	Addons            map[string]AddonSource `yaml:"addons"`
 	PythonPackages    *[]string              `yaml:"pythonPackages"`
 	Odoo              OdooSettings           `yaml:"odoo"`
+	Database          *DatabaseSettings      `yaml:"database"`
 }
 
 // AddonSource fields are optional so an overlay can override one field of an
@@ -144,6 +146,12 @@ type SecretRef struct {
 	Literal string `yaml:"literal"`
 }
 
+// DatabaseSettings selects the environment's default database (ADR 0012
+// §10). create arrives with database creation.
+type DatabaseSettings struct {
+	Name *string `yaml:"name"`
+}
+
 type EnvironmentOverlay struct {
 	OdooVersion       *string                `yaml:"odooVersion"`
 	Python            *string                `yaml:"python"`
@@ -154,6 +162,7 @@ type EnvironmentOverlay struct {
 	Addons            map[string]AddonSource `yaml:"addons"`
 	PythonPackages    *[]string              `yaml:"pythonPackages"`
 	Odoo              *OdooSettings          `yaml:"odoo"`
+	Database          *DatabaseSettings      `yaml:"database"`
 }
 
 type LocalDocument struct {
@@ -168,6 +177,7 @@ type LocalProjectOverlay struct {
 	BaseImage         *string                `yaml:"baseImage"`
 	Addons            map[string]AddonSource `yaml:"addons"`
 	Odoo              *LocalOdooSettings     `yaml:"odoo"`
+	Database          *DatabaseSettings      `yaml:"database"`
 }
 
 type LocalEnvironmentOverlay struct {
@@ -179,6 +189,7 @@ type LocalEnvironmentOverlay struct {
 	RuntimeConnection *string                `yaml:"runtimeConnection"`
 	Addons            map[string]AddonSource `yaml:"addons"`
 	Odoo              *LocalOdooSettings     `yaml:"odoo"`
+	Database          *DatabaseSettings      `yaml:"database"`
 }
 
 // InvocationPatch holds only values explicitly provided for one invocation.
@@ -213,6 +224,7 @@ type ResolvedConfig struct {
 	Addons            []ResolvedAddon           `yaml:"addons" json:"addons"`
 	PythonPackages    []string                  `yaml:"pythonPackages" json:"pythonPackages"`
 	Odoo              ResolvedOdoo              `yaml:"odoo" json:"odoo"`
+	Database          ResolvedDatabase          `yaml:"database" json:"database"`
 	Preferences       ResolvedPreferences       `yaml:"preferences" json:"preferences"`
 }
 
@@ -271,6 +283,11 @@ func (l *ResolvedSourceLocation) describe() string {
 	}
 }
 
+// ResolvedDatabase is empty when no default database is configured.
+type ResolvedDatabase struct {
+	Name string `yaml:"name,omitempty" json:"name,omitempty"`
+}
+
 type ResolvedPreferences struct {
 	Output string `yaml:"output" json:"output"`
 	Color  bool   `yaml:"color" json:"color"`
@@ -294,6 +311,8 @@ func (c ResolvedConfig) Lookup(field FieldPath) (string, bool) {
 		return joinDimensions(c.Unsupported), true
 	case FieldBaseImage:
 		return c.BaseImage, true
+	case FieldDatabaseName:
+		return c.Database.Name, true
 	case FieldOdooCommunity:
 		return c.Odoo.Source.Community.describe(), true
 	case FieldOdooEnterprise:
