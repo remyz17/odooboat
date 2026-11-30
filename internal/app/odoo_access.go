@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,8 +21,6 @@ const maintenanceDatabase = "postgres"
 // postgresSystemUser runs psql in the server container, over its local
 // socket (ADR 0010 §2).
 const postgresSystemUser = "postgres"
-
-const databasesQuery = "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname"
 
 type ShellRequest struct {
 	Selector Selector
@@ -51,16 +48,6 @@ func psqlCommand(db string, args []string) []string {
 	return append([]string{"psql", "-U", envspec.PostgresUser, "-v", "ON_ERROR_STOP=1", "-d", db}, args...)
 }
 
-func parseDatabases(out string) []string {
-	var names []string
-	for _, line := range strings.Split(out, "\n") {
-		if line != "" {
-			names = append(names, line)
-		}
-	}
-	return names
-}
-
 // Shell opens Odoo's shell on a database, in the running Odoo container.
 func (s WorkspaceService) Shell(ctx context.Context, req ShellRequest) (SessionResult, error) {
 	b, release, err := s.connectBound(ctx, req.Selector)
@@ -70,6 +57,9 @@ func (s WorkspaceService) Shell(ctx context.Context, req ShellRequest) (SessionR
 	defer release()
 	db, err := b.database(ctx, req.Database, false, req.Session)
 	if err != nil {
+		return SessionResult{}, err
+	}
+	if err := b.checkSeries(ctx, db); err != nil {
 		return SessionResult{}, err
 	}
 	return b.exec(ctx, runtime.RoleOdoo, runtime.ExecRequest{Cmd: shellCommand(db, req.Args)}, req.Session)
@@ -89,8 +79,9 @@ func (s WorkspaceService) Psql(ctx context.Context, req PsqlRequest) (SessionRes
 	return b.exec(ctx, runtime.RolePostgres, runtime.ExecRequest{Cmd: psqlCommand(db, req.Args), User: postgresSystemUser}, req.Session)
 }
 
-// database applies the selection rule of ADR 0010 §4: the requested
-// database, else the only one, else psql's maintenance database.
+// database applies the selection of ADR 0012 §2: the requested database,
+// else the configured default, else the only candidate, else psql's
+// maintenance database.
 func (b boundEnvironment) database(ctx context.Context, requested string, maintenanceOK bool, s Session) (string, error) {
 	if requested != "" {
 		return requested, nil
@@ -99,29 +90,28 @@ func (b boundEnvironment) database(ctx context.Context, requested string, mainte
 	if err != nil {
 		return "", err
 	}
-	var out, errOut bytes.Buffer
-	result, err := b.containers.ExecContainer(ctx, pg.ID, runtime.ExecRequest{User: postgresSystemUser, Stdout: &out, Stderr: &errOut,
-		Cmd: []string{"psql", "-U", envspec.PostgresUser, "-d", maintenanceDatabase, "-AtX", "-c", databasesQuery}})
+	dbs, err := b.listDatabases(ctx, pg)
 	if err != nil {
 		return "", err
 	}
-	if result.ExitCode != 0 {
-		return "", fmt.Errorf("%w: listing databases exited %d: %s", ErrDatabase, result.ExitCode, strings.TrimSpace(errOut.String()))
-	}
-	names := parseDatabases(out.String())
+	configured := b.cfg.Database.Name
+	name, names := defaultDatabase(configured, dbs)
 	switch {
-	case len(names) == 1:
+	case name != "":
 		if s.Reporter != nil {
-			s.Reporter.Report(DatabaseSelected{Name: names[0]})
+			s.Reporter.Report(DatabaseSelected{Name: name})
 		}
-		return names[0], nil
+		return name, nil
+	case configured != "":
+		return "", WithHint(fmt.Errorf("%w: configured database %q does not exist in environment %q",
+			ErrDatabase, configured, b.cfg.EnvironmentName), "odooboat db list")
 	case len(names) > 1:
 		quoted := make([]string, len(names))
 		for i, n := range names {
 			quoted[i] = fmt.Sprintf("%q", n)
 		}
 		return "", WithHint(fmt.Errorf("%w: environment %q has several databases (%s)",
-			ErrDatabase, b.cfg.EnvironmentName, strings.Join(quoted, ", ")), "choose one with -d")
+			ErrDatabase, b.cfg.EnvironmentName, strings.Join(quoted, ", ")), "choose one with -d, or set database.name")
 	case maintenanceOK:
 		return maintenanceDatabase, nil
 	}

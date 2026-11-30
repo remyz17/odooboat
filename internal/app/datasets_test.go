@@ -1,0 +1,403 @@
+package app
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"path"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/remyz17/odooboat/internal/envspec"
+	"github.com/remyz17/odooboat/internal/runtime"
+)
+
+// fakeDatabase is one database of pgFake's cluster. latestVersion nil means
+// a database without ir_module_module.
+type fakeDatabase struct {
+	owner            string
+	allowConnections bool
+	latestVersion    *string
+}
+
+func odooDatabase(latest string) *fakeDatabase {
+	return &fakeDatabase{owner: envspec.PostgresUser, allowConnections: true, latestVersion: &latest}
+}
+
+func plainDatabase() *fakeDatabase {
+	return &fakeDatabase{owner: envspec.PostgresUser, allowConnections: true}
+}
+
+// sqlCall is one psql invocation pgFake answered.
+type sqlCall struct {
+	db     string
+	script string
+	vars   map[string]string
+	user   string
+}
+
+// pgFake answers the psql scripts and filestore commands of dataset
+// operations from a model of the cluster and the Odoo data directory, so
+// tests assert on what happened to the data rather than on command text.
+type pgFake struct {
+	dbs map[string]*fakeDatabase
+	// filestores and records hold the dataset names whose filestore or
+	// metadata record exists, independently of the database.
+	filestores, records map[string]bool
+	calls               []sqlCall
+	// failOn makes a psql script or a command containing it fail, after
+	// the script lines before it are applied.
+	failOn string
+}
+
+func newPGFake(dbs map[string]*fakeDatabase) *pgFake {
+	return &pgFake{dbs: dbs, filestores: map[string]bool{}, records: map[string]bool{}}
+}
+
+// databases installs a pgFake over dbs on the fixture's engine.
+func (f *lifecycleFixture) databases(dbs map[string]*fakeDatabase) *pgFake {
+	fake := newPGFake(dbs)
+	f.engine.execOutput = fake.exec
+	return fake
+}
+
+func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
+	if len(req.Cmd) == 0 {
+		return "", 0
+	}
+	switch req.Cmd[0] {
+	case "psql":
+		return p.psql(req)
+	case "test":
+		if p.exists(req.Cmd[len(req.Cmd)-1]) {
+			return "", 0
+		}
+		return "", 1
+	case "rm":
+		if p.failOn != "" && strings.Contains(strings.Join(req.Cmd, " "), p.failOn) {
+			return "rm: injected failure\n", 1
+		}
+		p.remove(req.Cmd[len(req.Cmd)-1])
+		return "", 0
+	}
+	return "", 0
+}
+
+func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
+	call := sqlCall{vars: map[string]string{}, user: req.User}
+	for i := 0; i < len(req.Cmd)-1; i++ {
+		switch req.Cmd[i] {
+		case "-d":
+			call.db = req.Cmd[i+1]
+		case "-v":
+			if k, v, ok := strings.Cut(req.Cmd[i+1], "="); ok && k != "ON_ERROR_STOP" {
+				call.vars[k] = v
+			}
+		}
+	}
+	if req.Stdin != nil {
+		script, _ := io.ReadAll(req.Stdin)
+		call.script = string(script)
+	}
+	p.calls = append(p.calls, call)
+
+	if call.db != maintenanceDatabase {
+		d, ok := p.dbs[call.db]
+		if !ok || !d.allowConnections {
+			return "psql: error: FATAL: database \"" + call.db + "\" does not exist or does not allow connections\n", 2
+		}
+	}
+	script := call.script
+	failed := false
+	if p.failOn != "" {
+		if i := strings.Index(script, p.failOn); i >= 0 {
+			script, failed = script[:i], true
+		}
+	}
+	name := call.vars["name"]
+	if strings.Contains(script, "ALLOW_CONNECTIONS false") {
+		if d, ok := p.dbs[name]; ok {
+			d.allowConnections = false
+		}
+	}
+	if strings.Contains(script, "DROP DATABASE") {
+		delete(p.dbs, name)
+	}
+	if failed {
+		return "ERROR: injected\n", 1
+	}
+	switch {
+	case strings.Contains(script, "json_agg"):
+		return p.listing(), 0
+	case strings.Contains(script, "to_regclass"):
+		if v := p.dbs[call.db].latestVersion; v != nil {
+			return *v + "\n", 0
+		}
+		return "", 0
+	}
+	return "", 0
+}
+
+func (p *pgFake) listing() string {
+	type row struct {
+		Name             string `json:"name"`
+		Owner            string `json:"owner"`
+		AllowConnections bool   `json:"allowConnections"`
+	}
+	rows := []row{}
+	for name, d := range p.dbs {
+		rows = append(rows, row{name, d.owner, d.allowConnections})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+	out, _ := json.Marshal(rows)
+	return string(out) + "\n"
+}
+
+// datasetOf maps a filestore or record path to its dataset and kind.
+func datasetOf(p string) (name string, record bool) {
+	if dir, file := path.Split(p); dir == path.Join(envspec.DataDir, "odooboat", "datasets")+"/" {
+		return strings.TrimSuffix(file, ".json"), true
+	}
+	return path.Base(p), false
+}
+
+func (p *pgFake) exists(target string) bool {
+	name, record := datasetOf(target)
+	if record {
+		return p.records[name]
+	}
+	return p.filestores[name]
+}
+
+func (p *pgFake) remove(target string) {
+	name, record := datasetOf(target)
+	if record {
+		delete(p.records, name)
+	} else {
+		delete(p.filestores, name)
+	}
+}
+
+// scriptsTo lists the psql scripts sent to database db.
+func (p *pgFake) scriptsTo(db string) []string {
+	var out []string
+	for _, c := range p.calls {
+		if c.db == db {
+			out = append(out, c.script)
+		}
+	}
+	return out
+}
+
+func TestDatasetState(t *testing.T) {
+	for _, tc := range []struct {
+		d    databaseInfo
+		want DatasetState
+	}{
+		{databaseInfo{"demo", "odoo", true}, DatasetReady},
+		{databaseInfo{"ob-test-1", "odoo", true}, DatasetThrowaway},
+		{databaseInfo{"ob-restore-1", "odoo", true}, DatasetPreparing},
+		{databaseInfo{"demo", envspec.StagingRole, true}, DatasetPreparing},
+		{databaseInfo{"ob-test-1", "odoo", false}, DatasetClosed},
+	} {
+		if got := datasetState(tc.d); got != tc.want {
+			t.Errorf("datasetState(%+v) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+func TestDefaultDatabase(t *testing.T) {
+	demo, test := databaseInfo{"demo", "odoo", true}, databaseInfo{"ob-test-1", "odoo", true}
+	staged := databaseInfo{"staged", envspec.StagingRole, true}
+	for _, tc := range []struct {
+		name       string
+		configured string
+		dbs        []databaseInfo
+		want       string
+		candidates []string
+	}{
+		{"configured present", "demo", []databaseInfo{demo, test}, "demo", nil},
+		{"configured reserved present", "ob-test-1", []databaseInfo{demo, test}, "ob-test-1", nil},
+		{"configured missing", "missing", []databaseInfo{demo}, "", nil},
+		{"rule skips reserved and staging", "", []databaseInfo{demo, test, staged}, "demo", []string{"demo"}},
+		{"rule with several", "", []databaseInfo{{"a", "odoo", true}, {"b", "odoo", true}}, "", []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, candidates := defaultDatabase(tc.configured, tc.dbs)
+			if got != tc.want || !slices.Equal(candidates, tc.candidates) {
+				t.Fatalf("defaultDatabase = %q, %q, want %q, %q", got, candidates, tc.want, tc.candidates)
+			}
+		})
+	}
+}
+
+func TestSeriesOf(t *testing.T) {
+	for in, want := range map[string]string{"18.0.1.3": "18.0", "saas~18.2.1.3": "saas~18.2", "18": "", "": ""} {
+		if got := seriesOf(in); got != want {
+			t.Errorf("seriesOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDatabaseSelection(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	first := f.mustUp()
+	mixed := func() map[string]*fakeDatabase {
+		closed := odooDatabase("18.0.1.3")
+		closed.allowConnections = false
+		staged := odooDatabase("18.0.1.3")
+		staged.owner = envspec.StagingRole
+		return map[string]*fakeDatabase{
+			"demo": odooDatabase("18.0.1.3"), "ob-test-1": odooDatabase("18.0.1.3"),
+			"ob-restore-2": odooDatabase("18.0.1.3"), "staged": staged, "closedOne": closed,
+		}
+	}
+	shellDB := func(t *testing.T) string {
+		t.Helper()
+		cmd := f.lastSession().req.Cmd
+		return cmd[len(cmd)-1]
+	}
+
+	t.Run("explicit", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"x": odooDatabase("18.0.1.3")})
+		events, err := f.shell("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 0 {
+			t.Fatalf("events with -d = %#v, want none", events)
+		}
+		for _, c := range fake.calls {
+			if strings.Contains(c.script, "json_agg") {
+				t.Fatalf("an explicit database was listed: %+v", c)
+			}
+		}
+		if shellDB(t) != "x" {
+			t.Fatalf("shell database = %q", shellDB(t))
+		}
+	})
+	t.Run("rule skips reserved, staging and closed", func(t *testing.T) {
+		fake := f.databases(mixed())
+		events, err := f.shell("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(events, []Event{DatabaseSelected{Name: "demo"}}) || shellDB(t) != "demo" {
+			t.Fatalf("events = %#v, database %q, want demo", events, shellDB(t))
+		}
+		list := fake.calls[0]
+		if list.db != maintenanceDatabase || list.user != postgresSystemUser || !strings.Contains(list.script, "NOT datistemplate") ||
+			!strings.Contains(list.script, "datname <> 'postgres'") {
+			t.Fatalf("listing call = %+v", list)
+		}
+	})
+	t.Run("configured present", func(t *testing.T) {
+		f.rewrite("  database:\n    name: other\n")
+		defer f.rewrite("")
+		dbs := mixed()
+		dbs["other"] = odooDatabase("18.0.1.3")
+		f.databases(dbs)
+		events, err := f.shell("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(events, []Event{DatabaseSelected{Name: "other"}}) || shellDB(t) != "other" {
+			t.Fatalf("events = %#v, database %q, want other", events, shellDB(t))
+		}
+	})
+	t.Run("configured missing", func(t *testing.T) {
+		f.rewrite("  database:\n    name: missing\n")
+		defer f.rewrite("")
+		f.databases(mixed())
+		_, err := f.shell("")
+		if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), `"missing"`) || Hint(err) != "odooboat db list" {
+			t.Fatalf("configured missing = %v (hint %q), want ErrDatabase naming it", err, Hint(err))
+		}
+	})
+	t.Run("explicit beats a missing configured database", func(t *testing.T) {
+		f.rewrite("  database:\n    name: missing\n")
+		defer f.rewrite("")
+		f.databases(mixed())
+		if _, err := f.shell("demo"); err != nil || shellDB(t) != "demo" {
+			t.Fatalf("shell -d demo = %v, database %q", err, shellDB(t))
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		f.databases(map[string]*fakeDatabase{"ob-test-1": odooDatabase("18.0.1.3")})
+		_, err := f.shell("")
+		if !errors.Is(err, ErrDatabase) || !strings.Contains(Hint(err), "database manager") || !strings.Contains(Hint(err), first.URL) {
+			t.Fatalf("shell without databases = %v, want ErrDatabase naming the manager at %s", err, first.URL)
+		}
+		if _, err := f.psql(""); err != nil {
+			t.Fatal(err)
+		}
+		if cmd := f.lastSession().req.Cmd; !slices.Equal(cmd[5:7], []string{"-d", "postgres"}) {
+			t.Fatalf("psql command = %q", cmd)
+		}
+	})
+	t.Run("several", func(t *testing.T) {
+		f.databases(map[string]*fakeDatabase{"a": odooDatabase("18.0.1.3"), "b": odooDatabase("18.0.1.3")})
+		for _, run := range []func(string) ([]Event, error){f.shell, f.psql} {
+			if _, err := run(""); !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), `"a"`) || !strings.Contains(err.Error(), `"b"`) {
+				t.Fatalf("several databases = %v, want ErrDatabase listing a and b", err)
+			}
+		}
+	})
+	t.Run("listing fails", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.failOn = "json_agg"
+		if _, err := f.shell(""); !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "injected") {
+			t.Fatalf("failing listing = %v", err)
+		}
+	})
+}
+
+func TestShellSeriesCheck(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	f.databases(map[string]*fakeDatabase{
+		"current": odooDatabase("18.0.1.3"), "older": odooDatabase("17.0.1.3"),
+		"plain": plainDatabase(), "uninstalled": odooDatabase(""),
+	})
+	sessions := func() int { return len(f.engine.sessionCalls) }
+
+	if _, err := f.shell("current"); err != nil {
+		t.Fatalf("same series: %v", err)
+	}
+	before := sessions()
+	_, err := f.shell("older")
+	if !errors.Is(err, ErrIncompatibleData) || !strings.Contains(err.Error(), "17.0") || !strings.Contains(err.Error(), "18.0") {
+		t.Fatalf("other series = %v, want ErrIncompatibleData naming 17.0 and 18.0", err)
+	}
+	for _, db := range []string{"plain", "uninstalled"} {
+		if _, err := f.shell(db); !errors.Is(err, ErrIncompatibleData) || !strings.Contains(err.Error(), "not an Odoo database") {
+			t.Fatalf("%s = %v, want not an Odoo database", db, err)
+		}
+	}
+	if sessions() != before {
+		t.Fatalf("a refused shell started a session")
+	}
+	if _, err := f.psql("older"); err != nil {
+		t.Fatalf("psql does not check the series: %v", err)
+	}
+}
+
+func TestSQLNamesAreVariables(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	for _, name := range []string{`we"ird`, "it's"} {
+		fake := f.databases(map[string]*fakeDatabase{name: odooDatabase("18.0.1.3")})
+		if _, err := f.shell(name); err != nil {
+			t.Fatalf("shell -d %s: %v", name, err)
+		}
+		scripts := fake.scriptsTo(name)
+		if len(scripts) != 1 {
+			t.Fatalf("scripts to %s = %q, want the series query", name, scripts)
+		}
+		if strings.Contains(scripts[0], name) {
+			t.Fatalf("the name %s was spliced into SQL: %q", name, scripts[0])
+		}
+	}
+}

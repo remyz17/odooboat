@@ -46,6 +46,9 @@ const (
 	// published and the network is private (ADR 0009 §2).
 	PostgresUser     = "odoo"
 	PostgresPassword = "odoo"
+	// StagingRole owns a cloned or restored database until it is ready, so
+	// Odoo's list_dbs, and with it the cron workers, ignore it (ADR 0012 A1.1).
+	StagingRole = "odooboat_staging"
 )
 
 // Identity names the environment and the operation creating resources.

@@ -205,8 +205,8 @@ func newShellCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "shell [-d DATABASE] [-- ODOO_ARGS...]",
 		Short: "Open Odoo's shell on a database of the running environment",
-		Long: "Open Odoo's shell in the running Odoo container. Without -d, the only database\n" +
-			"is used. A script piped on stdin runs without a terminal, then its transaction\n" +
+		Long: "Open Odoo's shell in the running Odoo container. Without -d, database.name is\n" +
+			"used, else the only database. A database of another series is refused. A script piped on stdin runs without a terminal, then its transaction\n" +
 			"is rolled back: call env.cr.commit() to keep its changes. An uncaught exception\n" +
 			"exits 1. The shell never serves HTTP, so it works with workers above 0.\n" +
 			"Arguments after -- go to Odoo, for example --log-level=warn.",
@@ -224,7 +224,7 @@ func newShellCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVarP(&database, "database", "d", "", "database to open; default: the only one")
+	cmd.Flags().StringVarP(&database, "database", "d", "", "database to open; default: database.name, else the only one")
 	cmd.Flags().BoolVar(&noTTY, "no-tty", false, "never allocate a terminal")
 	markExecFamily(cmd)
 	return cmd
@@ -236,8 +236,8 @@ func newPsqlCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "psql [-d DATABASE] [-- PSQL_ARGS...]",
 		Short: "Open psql on a database of the running environment",
-		Long: "Open psql in the running PostgreSQL container. Without -d, the only database is\n" +
-			"used, or postgres when there is none. A script stops at its first error\n" +
+		Long: "Open psql in the running PostgreSQL container. Without -d, database.name is\n" +
+			"used, else the only database, or postgres when there is none. A script stops at its first error\n" +
 			"(ON_ERROR_STOP=1) and exits non-zero. Arguments after -- go to psql.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := rejectOutput(cmd, global); err != nil {
@@ -253,7 +253,7 @@ func newPsqlCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVarP(&database, "database", "d", "", "database to open; default: the only one, else postgres")
+	cmd.Flags().StringVarP(&database, "database", "d", "", "database to open; default: database.name, else the only one, else postgres")
 	cmd.Flags().BoolVar(&noTTY, "no-tty", false, "never allocate a terminal")
 	markExecFamily(cmd)
 	return cmd
