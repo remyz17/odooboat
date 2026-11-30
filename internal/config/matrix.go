@@ -37,6 +37,9 @@ type matrixSeries struct {
 	Python      matrixPython      `yaml:"python"`
 	Postgres    matrixPostgres    `yaml:"postgres"`
 	Wkhtmltopdf matrixWkhtmltopdf `yaml:"wkhtmltopdf"`
+	// ExtraPackages are requirements the series' base installs in addition
+	// to the series requirements, resolved with them.
+	ExtraPackages []string `yaml:"extraPackages"`
 }
 
 type matrixPython struct {
@@ -77,6 +80,9 @@ type SeriesEntry struct {
 	DefaultPython   string
 	DefaultPostgres int
 	Wkhtmltopdf     Wkhtmltopdf
+	// ExtraPackages are packages the series' base installs in addition to
+	// its requirements, resolved with them. Nil when the series declares none.
+	ExtraPackages []string
 }
 
 // Wkhtmltopdf identifies the patched wkhtmltopdf package of a series: Version
@@ -173,6 +179,11 @@ func ParseMatrix(data []byte) (Matrix, error) {
 		check(slices.Contains(postgres.Supported, postgres.Default), ".postgres.default",
 			"default postgres major must be one of the supported majors", strconv.Itoa(postgres.Default))
 
+		for i, entry := range authored.ExtraPackages {
+			check(pythonPackageRe.MatchString(entry), fmt.Sprintf(".extraPackages[%d]", i),
+				"python package must be a name with optional extras and version specifiers", entry)
+		}
+
 		m.series[name] = SeriesEntry{
 			Series:          name,
 			Distro:          authored.Distro,
@@ -181,6 +192,7 @@ func ParseMatrix(data []byte) (Matrix, error) {
 			DefaultPython:   python.Default,
 			DefaultPostgres: postgres.Default,
 			Wkhtmltopdf:     Wkhtmltopdf{Version: authored.Wkhtmltopdf.Version, Build: authored.Wkhtmltopdf.Build},
+			ExtraPackages:   slices.Clone(authored.ExtraPackages),
 		}
 	}
 	if err := c.err(); err != nil {
