@@ -4,6 +4,6 @@
 schema: 1
 bases:
   "18.0":
-    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:007271eb24f0810a9b65209c6a4f89c9a1638ddee403fa5b344cb19e8a4d3555
-    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:bd2f93fe7be1255088d1bbdb670b7bfd8715d72adc1a04ff8ea79baf23b9ea3d
-    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:c87995ba46da437e089fa29fa667d608328f86e74caa19cb3dfd8ee406c89422
+    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:5cbaefa2a24c8d1832904113d75700c4337d6d56c9ae29762263d63340acc143
+    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:4ab12d951470be5a7fa48c5ca5eca3625f80fe038d9df0d11e55355833805c38
+    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:5d72435750b6a6e152da5563824f5914b600f1d81b4b25db33ff2410c8da4e67
