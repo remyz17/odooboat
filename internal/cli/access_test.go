@@ -238,7 +238,7 @@ func TestRawSessionNoticeUsesCRLF(t *testing.T) {
 	if !strings.Contains(r.stderr, "using database \"db\"\r\n") {
 		t.Fatalf("stderr %q lacks the notice in raw mode", r.stderr)
 	}
-	if !strings.HasSuffix(r.stderr, "selection failed\n") || strings.HasSuffix(r.stderr, "\r\n") {
+	if !strings.HasSuffix(r.stderr, "database operation failed\n") || strings.HasSuffix(r.stderr, "\r\n") {
 		t.Fatalf("stderr %q: the error after the session must end with a plain newline", r.stderr)
 	}
 }

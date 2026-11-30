@@ -54,6 +54,9 @@ type pgFake struct {
 	// failOn makes a psql script or a command containing it fail, after
 	// the script lines before it are applied.
 	failOn string
+	// testExit, when set, is the exit code of every test command, as when
+	// the check itself fails.
+	testExit int
 }
 
 func newPGFake(dbs map[string]*fakeDatabase) *pgFake {
@@ -75,6 +78,9 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 	case "psql":
 		return p.psql(req)
 	case "test":
+		if p.testExit != 0 {
+			return "", p.testExit
+		}
 		if p.exists(req.Cmd[len(req.Cmd)-1]) {
 			return "", 0
 		}
@@ -597,12 +603,33 @@ func TestDropDatabase(t *testing.T) {
 		if d, ok := fake.dbs["demo"]; !ok || d.allowConnections || !fake.filestores["demo"] {
 			t.Fatalf("after a failed DROP: db %+v, filestore %v", d, fake.filestores["demo"])
 		}
+		if !strings.Contains(err.Error(), `database "demo" is left closed to connections`) ||
+			!strings.Contains(Hint(err), "odooboat db drop demo") {
+			t.Fatalf("failed DROP = %v (hint %q), want it to say demo is closed and how to finish", err, Hint(err))
+		}
 		fake.failOn = ""
 		if _, err := f.drop("demo", (&dropper{answer: true}).confirm); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok := fake.dbs["demo"]; ok || fake.filestores["demo"] || fake.records["demo"] {
 			t.Fatal("second drop left something")
+		}
+	})
+	t.Run("a failing existence check is an error, not absence", func(t *testing.T) {
+		fake := fresh()
+		fake.testExit = 127
+		if _, err := f.drop("demo", (&dropper{answer: true}).confirm); err == nil {
+			t.Fatal("drop succeeded although the filestore could not be checked")
+		}
+		if _, ok := fake.dbs["demo"]; !ok || !fake.filestores["demo"] {
+			t.Fatal("something was removed after a failed check")
+		}
+	})
+	t.Run("errors do not claim a selection failed", func(t *testing.T) {
+		fresh()
+		_, err := f.drop("-x", (&dropper{answer: true}).confirm)
+		if strings.Contains(err.Error(), "selection") {
+			t.Fatalf("err = %v", err)
 		}
 	})
 	t.Run("partial failure", func(t *testing.T) {
@@ -612,6 +639,9 @@ func TestDropDatabase(t *testing.T) {
 		var partial *PartialError
 		if !errors.As(err, &partial) || !strings.Contains(partial.Completed(), "database removed") {
 			t.Fatalf("err = %v, want a PartialError naming the removed database", err)
+		}
+		if hint := Hint(err); !strings.Contains(hint, "odooboat db drop demo") || strings.Contains(hint, "up") {
+			t.Fatalf("partial hint = %q, want db drop again", hint)
 		}
 		if _, ok := fake.dbs["demo"]; ok {
 			t.Fatal("the database should be gone")

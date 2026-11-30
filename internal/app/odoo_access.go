@@ -11,8 +11,8 @@ import (
 	"github.com/remyz17/odooboat/internal/runtime"
 )
 
-// ErrDatabase: no database could be selected for shell or psql.
-var ErrDatabase = errors.New("database selection failed")
+// ErrDatabase: a database could not be selected, found, or changed.
+var ErrDatabase = errors.New("database operation failed")
 
 // maintenanceDatabase is PostgreSQL's default database. It is never an Odoo
 // database, and psql falls back to it when there is none (ADR 0010 §4).
