@@ -268,11 +268,19 @@ func recordPath(name string) string {
 
 // pathExists tests path in container c.
 func (b boundEnvironment) pathExists(ctx context.Context, c runtime.ContainerInfo, target string) (bool, error) {
-	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: []string{"test", "-e", target}})
+	var errOut bytes.Buffer
+	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: []string{"test", "-e", target}, Stderr: &errOut})
 	if err != nil {
 		return false, err
 	}
-	return result.ExitCode == 0, nil
+	switch result.ExitCode {
+	case 0:
+		return true, nil
+	case 1:
+		return false, nil
+	}
+	// Above 1, test itself failed: absence is not known.
+	return false, fmt.Errorf("%w: checking %s exited %d: %s", ErrDatabase, target, result.ExitCode, strings.TrimSpace(errOut.String()))
 }
 
 // removePath removes target in container c, as the image's user.
@@ -358,6 +366,10 @@ func (s WorkspaceService) DropDatabase(ctx context.Context, req DropDatabaseRequ
 			err := do()
 			run.finish(ctx, err)
 			if err != nil {
+				// partial's default hint names up, which never finishes a drop.
+				if Hint(err) == "" {
+					err = WithHint(err, "run odooboat db drop "+req.Name+" again to finish, once the cause is fixed")
+				}
 				return partial(err, done)
 			}
 			result.Removed = append(result.Removed, kind)
@@ -366,6 +378,9 @@ func (s WorkspaceService) DropDatabase(ctx context.Context, req DropDatabaseRequ
 		}
 		if err := remove(ResourceDatabase, hasDatabase, func() error {
 			_, err := b.runSQL(ctx, pg, maintenanceDatabase, dropScript, map[string]string{"name": req.Name})
+			if err != nil && b.closedNow(ctx, pg, req.Name) {
+				err = fmt.Errorf("%w; database %q is left closed to connections", err, req.Name)
+			}
 			return err
 		}); err != nil {
 			return err
@@ -390,4 +405,14 @@ func boundFromLocked(env LockedEnvironment) (boundEnvironment, error) {
 		observedBinding: observedBinding{cfg: env.Config, binding: env.Binding, workspaceID: env.WorkspaceID, bound: true},
 		engine:          env.Engine, containers: containers,
 	}, nil
+}
+
+// closedNow reports whether database name exists and refuses connections,
+// as a failed drop may leave it; false when that cannot be read.
+func (b boundEnvironment) closedNow(ctx context.Context, pg runtime.ContainerInfo, name string) bool {
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == name && !d.AllowConnections })
 }
