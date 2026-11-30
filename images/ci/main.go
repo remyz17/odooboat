@@ -8,6 +8,8 @@
 //	    Check the metadata of a built base image against the matrix.
 //	go run ./images/ci bases -series 18.0 -python 3.12 -image REF@sha256:…
 //	    Record a published base image in images/bases.yaml.
+//	go run ./images/ci extras -series 16.0 > extra.txt
+//	    Print the series' extra base packages, one per line.
 package main
 
 import (
@@ -33,7 +35,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: ci matrix | ci verify -series SERIES -python PYTHON | ci bases -series SERIES -python PYTHON -image REF")
+		return errors.New("usage: ci matrix | ci verify -series SERIES -python PYTHON | ci bases -series SERIES -python PYTHON -image REF | ci extras -series SERIES")
 	}
 	matrix, err := config.EmbeddedMatrix()
 	if err != nil {
@@ -64,6 +66,17 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			return err
 		}
 		return recordBase(matrix, *file, *series, *python, *image)
+	case "extras":
+		flags := flag.NewFlagSet("extras", flag.ContinueOnError)
+		series := flags.String("series", "", "Odoo series")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		entry, ok := matrix.Lookup(*series)
+		if !ok {
+			return fmt.Errorf("series %q is not in the matrix", *series)
+		}
+		return writeExtras(stdout, entry)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -99,6 +112,18 @@ func buildMatrix(matrix config.Matrix) ([]build, error) {
 		}
 	}
 	return builds, nil
+}
+
+// writeExtras prints the extra packages of a series one per line, the
+// requirements file the base Dockerfile reads as extra.txt. A series without
+// extras prints nothing.
+func writeExtras(w io.Writer, entry config.SeriesEntry) error {
+	for _, pkg := range entry.ExtraPackages {
+		if _, err := fmt.Fprintln(w, pkg); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // distroImage maps a matrix distribution to the image the base is built from.
