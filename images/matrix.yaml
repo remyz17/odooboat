@@ -7,6 +7,44 @@
 schema: 1
 
 series:
+  # Evidence, checked 2026-11-29 at odoo/odoo 0d326de6 (branch 16.0):
+  # - python: odoo/__init__.py MIN_PY_VERSION = (3, 7), MAX_PY_VERSION =
+  #   (3, 12). 3.10 and 3.12 bases were verified on 2026-11-29; 3.10 is the
+  #   helper floor (ADR 0008 §12).
+  # - postgres: no floor in the code; the range of 18.0.
+  # - extraPackages: odoo/modules/module.py imports pkg_resources without a
+  #   fallback, uv venvs have no setuptools, and setuptools 81 removed
+  #   pkg_resources.
+  "16.0":
+    distro: debian-bookworm
+    python:
+      supported: ["3.10", "3.11", "3.12"]
+      default: "3.10"
+    postgres:
+      supported: [12, 13, 14, 15, 16, 17]
+      default: 16
+    wkhtmltopdf:
+      version: "0.12.6.1-3"
+      build: bookworm
+    extraPackages: ["setuptools<81"]
+
+  # Evidence, checked 2026-11-29 at odoo/odoo f1a2a4e5 (branch 17.0):
+  # - python: odoo/__init__.py MIN_PY_VERSION = (3, 10), MAX_PY_VERSION =
+  #   (3, 14). 3.13 is left out until a base image passes the helper suite on
+  #   it. odoo/modules/module.py falls back when pkg_resources is missing.
+  # - postgres: no floor in the code; the range of 18.0.
+  "17.0":
+    distro: debian-bookworm
+    python:
+      supported: ["3.10", "3.11", "3.12"]
+      default: "3.11"
+    postgres:
+      supported: [12, 13, 14, 15, 16, 17]
+      default: 16
+    wkhtmltopdf:
+      version: "0.12.6.1-3"
+      build: bookworm
+
   # Evidence, checked 2026-11-17:
   # - python: odoo/__init__.py MIN_PY_VERSION = (3, 10); documentation
   #   "Odoo requires Python 3.10 or later". 3.13 is left out until a base image
@@ -22,6 +60,40 @@ series:
       default: "3.12"
     postgres:
       supported: [12, 13, 14, 15, 16, 17]
+      default: 16
+    wkhtmltopdf:
+      version: "0.12.6.1-3"
+      build: bookworm
+
+  # Evidence, checked 2026-11-29 at odoo/odoo a52da839 (branch 19.0):
+  # - python: odoo/release.py MIN_PY_VERSION = (3, 10), MAX_PY_VERSION =
+  #   (3, 14). 3.13 is left out until a base image passes the helper suite on
+  #   it.
+  # - postgres: odoo/release.py MIN_PG_VERSION = 13.
+  "19.0":
+    distro: debian-bookworm
+    python:
+      supported: ["3.10", "3.11", "3.12"]
+      default: "3.12"
+    postgres:
+      supported: [13, 14, 15, 16, 17]
+      default: 16
+    wkhtmltopdf:
+      version: "0.12.6.1-3"
+      build: bookworm
+
+  # Evidence, checked 2026-11-29 at odoo/odoo bd6ea1ca (branch 20.0):
+  # - python: odoo/release.py MIN_PY_VERSION = (3, 12), MAX_PY_VERSION =
+  #   (3, 14). 3.13 is left out until a base image passes the helper suite on
+  #   it.
+  # - postgres: odoo/release.py MIN_PG_VERSION = 16.
+  "20.0":
+    distro: debian-bookworm
+    python:
+      supported: ["3.12"]
+      default: "3.12"
+    postgres:
+      supported: [16, 17]
       default: 16
     wkhtmltopdf:
       version: "0.12.6.1-3"

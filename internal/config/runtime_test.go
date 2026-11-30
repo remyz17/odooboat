@@ -47,7 +47,7 @@ func TestRuntimeCombinationValidation(t *testing.T) {
 		{
 			name:    "series outside the matrix",
 			project: strings.Replace(projectWith("", ""), `"18.0"`, `"15.0"`, 1),
-			class:   ErrResolved, want: "supported series: 18.0",
+			class:   ErrResolved, want: "supported series: 16.0, 17.0, 18.0, 19.0, 20.0",
 		},
 		{
 			name:    "saas series are out of scope",
