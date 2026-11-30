@@ -31,6 +31,7 @@ series:
     python: {supported: ["3.10", "3.12"], default: "3.12"}
     postgres: {supported: [15, 16], default: 16}
     wkhtmltopdf: {version: "0.12.6.1-3", build: bookworm}
+    extraPackages: ["setuptools<81"]
   "9.0":
     distro: debian-stretch
     python: {supported: ["3.5"], default: "3.5"}
@@ -51,10 +52,14 @@ func TestParseMatrix(t *testing.T) {
 		Series: "18.0", Distro: "debian-bookworm",
 		Python: []string{"3.10", "3.12"}, Postgres: []int{15, 16},
 		DefaultPython: "3.12", DefaultPostgres: 16,
-		Wkhtmltopdf: Wkhtmltopdf{Version: "0.12.6.1-3", Build: "bookworm"},
+		Wkhtmltopdf:   Wkhtmltopdf{Version: "0.12.6.1-3", Build: "bookworm"},
+		ExtraPackages: []string{"setuptools<81"},
 	}
 	if !ok || !reflect.DeepEqual(entry, want) {
 		t.Fatalf("entry = %+v", entry)
+	}
+	if old, _ := m.Lookup("9.0"); old.ExtraPackages != nil {
+		t.Fatalf("9.0 extra packages = %#v, want nil", old.ExtraPackages)
 	}
 	if _, ok := m.Lookup("17.0"); ok {
 		t.Fatal("17.0 must not be found")
@@ -76,6 +81,10 @@ func TestParseMatrixRejects(t *testing.T) {
 		{"unknown field", `distro: debian-bookworm`, "distro: debian-bookworm\n    arch: amd64", "unknown field"},
 		{"duplicate series", `"9.0":`, `"18.0":`, "duplicate mapping key"},
 		{"newer schema", `schema: 1`, `schema: 2`, "unsupported schema version"},
+		{"extra package option", `["setuptools<81"]`, `["--index-url x"]`, "python package must be a name"},
+		{"extra package url", `["setuptools<81"]`, `["pkg @ https://example.com/p.whl"]`, "python package must be a name"},
+		{"extra package marker", `["setuptools<81"]`, `["setuptools<81; python_version<'3.12'"]`, "python package must be a name"},
+		{"extra package empty", `["setuptools<81"]`, `[""]`, "python package must be a name"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
