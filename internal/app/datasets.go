@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -222,4 +225,169 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 		result.Databases = append(result.Databases, info)
 	}
 	return result, nil
+}
+
+// ErrNotConfirmed: a destructive operation was not confirmed (ADR 0011 A1).
+var ErrNotConfirmed = errors.New("not confirmed")
+
+const OperationDBDrop Operation = "db drop"
+
+type DropDatabaseRequest struct {
+	Selector Selector
+	Name     string
+	Wait     WaitOptions
+	// Confirm is asked once, after the dataset is found and before any
+	// change; nil or false means not confirmed. internal/app never reads a
+	// terminal (ADR 0011 A1).
+	Confirm  func(ctx context.Context, question string) (bool, error)
+	Reporter Reporter
+}
+
+type DropDatabaseResult struct {
+	Environment string `yaml:"environment" json:"environment"`
+	Name        string `yaml:"name" json:"name"`
+	// Removed lists the parts removed, in order: database, filestore,
+	// dataset-record.
+	Removed     []ResourceKind             `yaml:"removed" json:"removed"`
+	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
+}
+
+// dropScript closes the database to new connections, ends its sessions,
+// then drops it; it works on PostgreSQL 12, which lacks DROP ... WITH
+// (FORCE). A failed DROP leaves it closed, and db drop again finishes.
+const dropScript = `ALTER DATABASE :"name" ALLOW_CONNECTIONS false;
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = :'name' AND pid <> pg_backend_pid();
+DROP DATABASE :"name";
+`
+
+func filestorePath(name string) string { return path.Join(envspec.DataDir, "filestore", name) }
+
+func recordPath(name string) string {
+	return path.Join(envspec.DataDir, "odooboat", "datasets", name+".json")
+}
+
+// pathExists tests path in container c.
+func (b boundEnvironment) pathExists(ctx context.Context, c runtime.ContainerInfo, target string) (bool, error) {
+	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: []string{"test", "-e", target}})
+	if err != nil {
+		return false, err
+	}
+	return result.ExitCode == 0, nil
+}
+
+// removePath removes target in container c, as the image's user.
+func (b boundEnvironment) removePath(ctx context.Context, c runtime.ContainerInfo, target string) error {
+	var errOut bytes.Buffer
+	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: []string{"rm", "-rf", "--", target}, Stderr: &errOut})
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("%w: removing %s exited %d: %s", ErrDatabase, target, result.ExitCode, strings.TrimSpace(errOut.String()))
+	}
+	return nil
+}
+
+// DropDatabase removes a dataset: its database, its filestore and its
+// record (ADR 0012 §8), under the environment lock and after confirmation.
+func (s WorkspaceService) DropDatabase(ctx context.Context, req DropDatabaseRequest) (DropDatabaseResult, error) {
+	result := DropDatabaseResult{Name: req.Name, Removed: []ResourceKind{}}
+	if !config.ValidDatabaseName(req.Name) {
+		return result, fmt.Errorf("%w: %q is not a valid database name; Odoo's rule is %s", ErrDatabase, req.Name, config.DatabaseNameRule)
+	}
+	// withEnvironment binds an unbound environment; a dataset operation
+	// never does, so it checks first (ADR 0012 §1).
+	o, err := s.observeBinding(req.Selector)
+	if err != nil {
+		return result, err
+	}
+	if !o.bound {
+		return result, WithHint(fmt.Errorf("%w: environment %q has never been started", ErrNotRunning, o.cfg.EnvironmentName),
+			"run odooboat up")
+	}
+	tracker := newTracker(req.Reporter)
+	err = s.withEnvironment(ctx, req.Selector, OperationDBDrop, req.Wait, req.Reporter, func(ctx context.Context, env LockedEnvironment) error {
+		result.Environment, result.Preferences = env.Name, env.Preferences
+		b, err := boundFromLocked(env)
+		if err != nil {
+			return err
+		}
+		pg, err := b.running(ctx, runtime.RolePostgres)
+		if err != nil {
+			return err
+		}
+		odoo, err := b.running(ctx, runtime.RoleOdoo)
+		if err != nil {
+			return err
+		}
+
+		dbs, err := b.listDatabases(ctx, pg)
+		if err != nil {
+			return err
+		}
+		hasDatabase := slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == req.Name })
+		hasFilestore, err := b.pathExists(ctx, odoo, filestorePath(req.Name))
+		if err != nil {
+			return err
+		}
+		hasRecord, err := b.pathExists(ctx, odoo, recordPath(req.Name))
+		if err != nil {
+			return err
+		}
+		if !hasDatabase && !hasFilestore && !hasRecord {
+			return WithHint(fmt.Errorf("%w: environment %q has no database %q", ErrDatabase, env.Name, req.Name), "odooboat db list")
+		}
+
+		if req.Confirm == nil {
+			return fmt.Errorf("%w: dropping %q needs a confirmation", ErrNotConfirmed, req.Name)
+		}
+		confirmed, err := req.Confirm(ctx, fmt.Sprintf("Drop database %q and its filestore?", req.Name))
+		if err != nil {
+			return err
+		}
+		if !confirmed {
+			return fmt.Errorf("%w: database %q was not dropped", ErrNotConfirmed, req.Name)
+		}
+
+		var done []ResourceReport
+		remove := func(kind ResourceKind, present bool, do func() error) error {
+			if !present {
+				return nil
+			}
+			run := tracker.start("", StepRemove, Subject{Kind: kind, Name: req.Name})
+			err := do()
+			run.finish(ctx, err)
+			if err != nil {
+				return partial(err, done)
+			}
+			result.Removed = append(result.Removed, kind)
+			done = append(done, ResourceReport{Name: string(kind), Action: ActionRemoved})
+			return nil
+		}
+		if err := remove(ResourceDatabase, hasDatabase, func() error {
+			_, err := b.runSQL(ctx, pg, maintenanceDatabase, dropScript, map[string]string{"name": req.Name})
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := remove(ResourceFilestore, hasFilestore, func() error { return b.removePath(ctx, odoo, filestorePath(req.Name)) }); err != nil {
+			return err
+		}
+		return remove(ResourceDatasetRecord, hasRecord, func() error { return b.removePath(ctx, odoo, recordPath(req.Name)) })
+	})
+	return result, err
+}
+
+// boundFromLocked views a locked environment as a bound one, to share the
+// helpers of the unlocked access commands.
+func boundFromLocked(env LockedEnvironment) (boundEnvironment, error) {
+	containers, ok := env.Engine.(runtime.ContainerStore)
+	if !ok || !env.Engine.Capabilities().Has(runtime.CapLabelsFilter) {
+		return boundEnvironment{}, fmt.Errorf("%w: runtime connection %q does not list containers by labels",
+			ErrRuntimeUnsupported, env.Binding.Connection.Alias)
+	}
+	return boundEnvironment{
+		observedBinding: observedBinding{cfg: env.Config, binding: env.Binding, workspaceID: env.WorkspaceID, bound: true},
+		engine:          env.Engine, containers: containers,
+	}, nil
 }

@@ -132,6 +132,7 @@ func (d Dependencies) access() AccessService {
 // environment's datasets (ADR 0012).
 type DatasetService interface {
 	ListDatabases(ctx context.Context, req app.DatabaseListRequest) (app.DatabaseListResult, error)
+	DropDatabase(ctx context.Context, req app.DropDatabaseRequest) (app.DropDatabaseResult, error)
 }
 
 func (d Dependencies) datasets() DatasetService {

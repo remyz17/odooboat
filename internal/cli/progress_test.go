@@ -165,6 +165,7 @@ type ttyStderr struct {
 }
 
 func (t ttyStderr) StderrIsTerminal() bool          { return t.tty }
+func (ttyStderr) StdinIsTerminal() bool             { return false }
 func (t ttyStderr) StderrSize() (width, height int) { return t.width, t.height }
 
 func TestAutoProgressJSONWithOutputJSON(t *testing.T) {

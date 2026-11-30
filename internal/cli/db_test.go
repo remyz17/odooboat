@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/remyz17/odooboat/internal/app"
 )
@@ -16,6 +19,8 @@ type fakeDatasets struct {
 	list    app.DatabaseListResult
 	listErr error
 	lists   []app.DatabaseListRequest
+	drops   []app.DropDatabaseRequest
+	dropped []string
 }
 
 func (f *fakeDatasets) ListDatabases(_ context.Context, req app.DatabaseListRequest) (app.DatabaseListResult, error) {
@@ -69,5 +74,118 @@ func TestDBListCommand(t *testing.T) {
 	r = runDatasets(t, &fakeDatasets{listErr: fmt.Errorf("%w: never started", app.ErrNotRunning)}, nil, "", "db", "list")
 	if r.code != ExitNotRunning {
 		t.Fatalf("not running: exit %d, want %d", r.code, ExitNotRunning)
+	}
+}
+
+// promptTerminal reports which of stdin and stderr are terminals.
+type promptTerminal struct {
+	noTerminal
+	stdin, stderr bool
+}
+
+func (t promptTerminal) StdinIsTerminal() bool  { return t.stdin }
+func (t promptTerminal) StderrIsTerminal() bool { return t.stderr }
+
+// blockingReader never returns, like a terminal nobody answers.
+type blockingReader struct{}
+
+func (blockingReader) Read([]byte) (int, error) { select {} }
+
+func TestConfirmer(t *testing.T) {
+	ask := func(t *testing.T, terminal Terminal, stdin io.Reader, yes bool) (bool, error, string) {
+		t.Helper()
+		var stderr bytes.Buffer
+		deps := Dependencies{Stdin: stdin, Stderr: &stderr, Terminal: terminal}
+		ok, err := confirmer(deps, &globalFlags{}, yes)(context.Background(), `Drop database "demo" and its filestore?`)
+		return ok, err, stderr.String()
+	}
+	both := promptTerminal{stdin: true, stderr: true}
+
+	if ok, err, written := ask(t, nil, strings.NewReader("n\n"), true); !ok || err != nil || written != "" {
+		t.Fatalf("--yes = %v, %v, wrote %q", ok, err, written)
+	}
+	for _, terminal := range []Terminal{nil, promptTerminal{stdin: true}, promptTerminal{stderr: true}} {
+		stdin := strings.NewReader("y\n")
+		ok, err, written := ask(t, terminal, stdin, false)
+		if ok || !errors.Is(err, app.ErrNotConfirmed) || !strings.Contains(app.Hint(err), "--yes") || written != "" || stdin.Len() != 2 {
+			t.Fatalf("%T without a terminal = %v, %v (hint %q), wrote %q", terminal, ok, err, app.Hint(err), written)
+		}
+	}
+	for answer, want := range map[string]bool{"y\n": true, "YES\n": true, " yes \n": true, "n\n": false, "\n": false, "maybe\n": false, "": false} {
+		ok, err, written := ask(t, both, strings.NewReader(answer), false)
+		if err != nil || ok != want {
+			t.Errorf("answer %q = %v, %v, want %v", answer, ok, err, want)
+		}
+		if written != `Drop database "demo" and its filestore? [y/N] ` {
+			t.Errorf("question written = %q", written)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := confirmer(Dependencies{Stdin: blockingReader{}, Stderr: io.Discard, Terminal: both}, &globalFlags{}, false)(ctx, "Drop?")
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted prompt = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("an interrupted prompt kept waiting for an answer")
+	}
+}
+
+func (f *fakeDatasets) DropDatabase(ctx context.Context, req app.DropDatabaseRequest) (app.DropDatabaseResult, error) {
+	f.drops = append(f.drops, req)
+	result := app.DropDatabaseResult{Environment: "default", Name: req.Name, Removed: []app.ResourceKind{}}
+	ok := false
+	var err error
+	if req.Confirm != nil {
+		ok, err = req.Confirm(ctx, fmt.Sprintf("Drop database %q and its filestore?", req.Name))
+	}
+	if err != nil {
+		return result, err
+	}
+	if !ok {
+		return result, fmt.Errorf("%w: database %q was not dropped", app.ErrNotConfirmed, req.Name)
+	}
+	f.dropped = append(f.dropped, req.Name)
+	result.Removed = []app.ResourceKind{app.ResourceDatabase, app.ResourceFilestore, app.ResourceDatasetRecord}
+	return result, nil
+}
+
+func TestDBDropCommand(t *testing.T) {
+	fake := &fakeDatasets{}
+	r := runDatasets(t, fake, nil, "", "db", "drop", "demo")
+	if r.code != ExitError || !strings.Contains(r.stderr, "--yes") || len(fake.dropped) != 0 {
+		t.Fatalf("without a terminal: exit %d, stderr %q, dropped %v", r.code, r.stderr, fake.dropped)
+	}
+
+	r = runDatasets(t, fake, nil, "", "db", "drop", "demo", "--yes")
+	if r.code != 0 || !strings.Contains(r.stdout, "demo") || !strings.Contains(r.stdout, "filestore") ||
+		!strings.Contains(r.stdout, "dataset-record") || len(fake.dropped) != 1 {
+		t.Fatalf("--yes: exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if req := fake.drops[len(fake.drops)-1]; req.Wait != lockWait || req.Reporter == nil {
+		t.Fatalf("request = %+v, want the lock wait and a reporter", req)
+	}
+
+	r = runDatasets(t, fake, nil, "", "--output", "json", "db", "drop", "demo", "--yes")
+	var decoded struct {
+		Environment string   `json:"environment"`
+		Name        string   `json:"name"`
+		Removed     []string `json:"removed"`
+	}
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &decoded) != nil || decoded.Name != "demo" ||
+		strings.Join(decoded.Removed, ",") != "database,filestore,dataset-record" {
+		t.Fatalf("json: exit %d, %q", r.code, r.stdout)
+	}
+
+	r = runDatasets(t, fake, nil, "", "db", "drop")
+	if r.code != ExitUsage {
+		t.Fatalf("without a name: exit %d", r.code)
 	}
 }

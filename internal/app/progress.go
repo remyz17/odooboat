@@ -26,8 +26,12 @@ const (
 	ResourceNetwork   ResourceKind = "network"
 	ResourceVolume    ResourceKind = "volume"
 	ResourceDatabase  ResourceKind = "database"
-	ResourceLayer     ResourceKind = "layer"
-	ResourceBuildStep ResourceKind = "build-step"
+	// ResourceFilestore and ResourceDatasetRecord are the other parts of
+	// a dataset (ADR 0012 §1, §3).
+	ResourceFilestore     ResourceKind = "filestore"
+	ResourceDatasetRecord ResourceKind = "dataset-record"
+	ResourceLayer         ResourceKind = "layer"
+	ResourceBuildStep     ResourceKind = "build-step"
 )
 
 // StepKind names what a step does.
