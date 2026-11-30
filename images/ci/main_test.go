@@ -33,8 +33,8 @@ func TestMatrixListsEveryPythonOfEverySeries(t *testing.T) {
 		t.Fatalf("builds = %d, want %d", len(decoded.Include), want)
 	}
 	first := decoded.Include[0]
-	if first.Series != "18.0" || first.Python != "3.10" || first.DistroImage != "debian:bookworm-slim" ||
-		first.WkhtmltopdfVersion != "0.12.6.1-3" || first.WkhtmltopdfBuild != "bookworm" || first.Tag != "18.0-py3.10-c1" {
+	if first.Series != "16.0" || first.Python != "3.10" || first.DistroImage != "debian:bookworm-slim" ||
+		first.WkhtmltopdfVersion != "0.12.6.1-3" || first.WkhtmltopdfBuild != "bookworm" || first.Tag != "16.0-py3.10-c1" {
 		t.Fatalf("first build = %+v", first)
 	}
 }
@@ -115,6 +115,13 @@ func TestExtras(t *testing.T) {
 	}
 	if out.String() != "" {
 		t.Fatalf("18.0 extras = %q, want none", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"extras", "-series", "16.0"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if want := "setuptools<81\n"; out.String() != want {
+		t.Fatalf("16.0 extras = %q, want %q", out.String(), want)
 	}
 	out.Reset()
 	err := run([]string{"extras", "-series", "15.0"}, nil, &out)

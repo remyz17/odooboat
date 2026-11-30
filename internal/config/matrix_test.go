@@ -124,3 +124,47 @@ func TestSeriesEntryUnsupported(t *testing.T) {
 		}
 	}
 }
+
+// The embedded series and their upstream floors (images/matrix.yaml): a
+// combination upstream refuses is a configuration error before any build.
+func TestEmbeddedSeriesFloors(t *testing.T) {
+	m, err := EmbeddedMatrix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Series(); !reflect.DeepEqual(got, []string{"16.0", "17.0", "18.0", "19.0", "20.0"}) {
+		t.Fatalf("series = %v", got)
+	}
+	defaults := map[string]string{"16.0": "3.10", "17.0": "3.11", "18.0": "3.12", "19.0": "3.12", "20.0": "3.12"}
+	for series, python := range defaults {
+		entry, _ := m.Lookup(series)
+		if entry.DefaultPython != python || entry.DefaultPostgres != 16 {
+			t.Errorf("%s defaults = %s/%d, want %s/16", series, entry.DefaultPython, entry.DefaultPostgres, python)
+		}
+		wantExtra := []string(nil)
+		if series == "16.0" {
+			wantExtra = []string{"setuptools<81"}
+		}
+		if !reflect.DeepEqual(entry.ExtraPackages, wantExtra) {
+			t.Errorf("%s extra packages = %#v, want %#v", series, entry.ExtraPackages, wantExtra)
+		}
+	}
+	cases := []struct {
+		series, python string
+		postgres       int
+		want           []Dimension
+	}{
+		{"20.0", "3.11", 16, []Dimension{DimensionPython}},
+		{"20.0", "3.12", 15, []Dimension{DimensionPostgres}},
+		{"19.0", "3.12", 12, []Dimension{DimensionPostgres}},
+		{"19.0", "3.10", 13, nil},
+		{"16.0", "3.10", 12, nil},
+		{"17.0", "3.13", 16, []Dimension{DimensionPython}},
+	}
+	for _, tc := range cases {
+		entry, _ := m.Lookup(tc.series)
+		if got := entry.Unsupported(tc.python, tc.postgres); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s Unsupported(%q, %d) = %v, want %v", tc.series, tc.python, tc.postgres, got, tc.want)
+		}
+	}
+}
