@@ -90,6 +90,8 @@ type Dependencies struct {
 	Interrupts Interrupts
 	// Access serves logs, exec, shell, and psql; nil means Workspace.
 	Access AccessService
+	// Datasets serves the db commands; nil means Workspace.
+	Datasets DatasetService
 	// Getenv reads process controls such as TERM and CI; nil means os.Getenv.
 	Getenv func(string) string
 	// Now stamps progress events; nil means time.Now.
@@ -124,6 +126,19 @@ func (d Dependencies) access() AccessService {
 		return d.Workspace
 	}
 	return d.Access
+}
+
+// DatasetService is the part of the workspace service that manages an
+// environment's datasets (ADR 0012).
+type DatasetService interface {
+	ListDatabases(ctx context.Context, req app.DatabaseListRequest) (app.DatabaseListResult, error)
+}
+
+func (d Dependencies) datasets() DatasetService {
+	if d.Datasets == nil {
+		return d.Workspace
+	}
+	return d.Datasets
 }
 
 func (d Dependencies) terminal() Terminal {
@@ -234,6 +249,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	root.AddCommand(newEnvironmentCommand(deps, global))
 	root.AddCommand(newUpCommand(deps, global), newDownCommand(deps, global), newStatusCommand(deps, global))
 	root.AddCommand(newLogsCommand(deps, global), newExecCommand(deps, global), newShellCommand(deps, global), newPsqlCommand(deps, global))
+	root.AddCommand(newDBCommand(deps, global))
 	return root
 }
 
