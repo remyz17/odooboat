@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -183,5 +184,74 @@ func TestExportDatabaseInterrupted(t *testing.T) {
 	}
 	if _, err := os.Stat(file); err == nil || len(leftovers(t, dir)) != 0 {
 		t.Fatal("file or leftovers remain")
+	}
+}
+
+// Odoo writing the filestore during the export makes GNU tar exit 1; that
+// is A4.1's documented cost, not a failure. Exit 2 stays fatal.
+func TestExportDatabaseFilestoreChangedDuringTar(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+	fake.filestores["demo"], fake.tarExit = true, 1
+	if _, err := f.export(context.Background(), "demo", filepath.Join(t.TempDir(), "demo.zip"), false); err != nil {
+		t.Fatalf("tar exit 1: %v", err)
+	}
+	var tarCmd []string
+	for _, c := range f.engine.execCalls {
+		if c.req.Cmd[0] == "tar" {
+			tarCmd = c.req.Cmd
+		}
+	}
+	for _, flag := range []string{"--warning=no-file-changed", "--warning=no-file-removed", "--warning=no-file-shrank"} {
+		if !slices.Contains(tarCmd, flag) {
+			t.Errorf("tar %q lacks %s", tarCmd, flag)
+		}
+	}
+	fake.tarExit = 2
+	if _, err := f.export(context.Background(), "demo", filepath.Join(t.TempDir(), "demo.zip"), false); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("tar exit 2: %v", err)
+	}
+}
+
+// The file gets the usual mode of a new file, or keeps an existing one's;
+// a symlinked FILE has its target replaced, not the link.
+func TestExportDatabaseFileMode(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+	dir := t.TempDir()
+
+	fresh := filepath.Join(dir, "fresh.zip")
+	if _, err := f.export(context.Background(), "demo", fresh, false); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(fresh); info.Mode().Perm()&0o044 == 0 {
+		t.Errorf("new file mode %v is not readable by group and others", info.Mode().Perm())
+	}
+
+	shared := filepath.Join(dir, "shared.zip")
+	os.WriteFile(shared, []byte("old"), 0o664)
+	os.Chmod(shared, 0o664)
+	if _, err := f.export(context.Background(), "demo", shared, true); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(shared); info.Mode().Perm() != 0o664 {
+		t.Errorf("--force changed the mode to %v", info.Mode().Perm())
+	}
+
+	target := filepath.Join(dir, "backups", "x.zip")
+	os.MkdirAll(filepath.Dir(target), 0o755)
+	os.WriteFile(target, []byte("old"), 0o644)
+	link := filepath.Join(dir, "latest.zip")
+	os.Symlink(target, link)
+	if _, err := f.export(context.Background(), "demo", link, true); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Lstat(link); info.Mode()&os.ModeSymlink == 0 {
+		t.Error("the symlink was replaced by a file")
+	}
+	if d, _ := archive.DetectDatabase(target); d.Format != archive.OdooZip {
+		t.Errorf("the link's target was not replaced: %s", d.Format)
 	}
 }

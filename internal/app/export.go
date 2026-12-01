@@ -51,17 +51,31 @@ type manifestReport struct {
 // only once complete.
 func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabaseRequest) (ExportDatabaseResult, error) {
 	result := ExportDatabaseResult{Name: req.Name, File: req.File}
-	dir := filepath.Dir(req.File)
+	// An existing FILE that is a symlink has its target replaced, not the
+	// link: the rename below would not follow it.
+	target := req.File
+	if info, err := os.Lstat(req.File); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(req.File)
+		if err != nil {
+			return result, fmt.Errorf("%w: resolving %s: %w", ErrDatabase, req.File, err)
+		}
+		target = resolved
+	}
+	// The file gets the usual mode of a new file, or keeps the one it
+	// replaces.
+	mode := os.FileMode(0o644)
+	dir := filepath.Dir(target)
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return result, fmt.Errorf("%w: directory %s does not exist", ErrDatabase, dir)
 	}
-	if info, err := os.Stat(req.File); err == nil {
+	if info, err := os.Stat(target); err == nil {
 		if info.IsDir() {
 			return result, fmt.Errorf("%w: %s is a directory", ErrDatabase, req.File)
 		}
 		if !req.Force {
 			return result, WithHint(fmt.Errorf("%w: %s already exists", ErrConflict, req.File), "add --force to overwrite it")
 		}
+		mode = info.Mode().Perm()
 	}
 
 	b, release, err := s.connectBound(ctx, req.Selector)
@@ -101,7 +115,7 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 		return result, err
 	}
 
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(req.File)+".odooboat-*")
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".odooboat-*")
 	if err != nil {
 		return result, fmt.Errorf("%w: %w", ErrDatabase, err)
 	}
@@ -142,17 +156,20 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 	if err := z.Close(); err != nil {
 		return result, err
 	}
+	if err := tmp.Chmod(mode); err != nil {
+		return result, err
+	}
 	if err := tmp.Sync(); err != nil {
 		return result, err
 	}
 	if err := tmp.Close(); err != nil {
 		return result, err
 	}
-	if err := os.Rename(tmp.Name(), req.File); err != nil {
+	if err := os.Rename(tmp.Name(), target); err != nil {
 		return result, fmt.Errorf("%w: %w", ErrDatabase, err)
 	}
 	committed = true
-	if info, err := os.Stat(req.File); err == nil {
+	if info, err := os.Stat(target); err == nil {
 		result.Size = info.Size()
 	}
 	return result, nil
@@ -196,7 +213,8 @@ func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.Cont
 	}()
 	stderr := &lastLines{max: 50}
 	run, err := b.containers.ExecContainer(ctx, odoo.ID, runtime.ExecRequest{
-		Cmd: []string{"tar", "-c", "-C", filestorePath(name), "."}, Stdout: pw, Stderr: stderr})
+		Cmd: []string{"tar", "--warning=no-file-changed", "--warning=no-file-removed", "--warning=no-file-shrank",
+			"-c", "-C", filestorePath(name), "."}, Stdout: pw, Stderr: stderr})
 	pw.CloseWithError(err)
 	got := <-consumed
 	if err != nil {
@@ -205,7 +223,9 @@ func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.Cont
 	if got.err != nil && !errors.Is(got.err, io.ErrClosedPipe) {
 		return got.files, fmt.Errorf("%w: %w", ErrDatabase, got.err)
 	}
-	if run.ExitCode != 0 {
+	// GNU tar exits 1 when a file changed, grew or vanished while it was
+	// read: Odoo kept working during the export, which A4.1 accepts.
+	if run.ExitCode > 1 {
 		return got.files, fmt.Errorf("%w: tar exited %d: %s", ErrDatabase, run.ExitCode, stderr.String())
 	}
 	return got.files, nil
