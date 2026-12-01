@@ -336,6 +336,12 @@ def adapt_problems(before, after, neutralize, reset, neutralized_value, expected
     return problems
 
 
+def param_setter(model):
+    """The method that writes a system parameter: 20.0 removed set_param,
+    and its own init writes with set_str."""
+    return getattr(model, "set_str", None) or model.set_param
+
+
 def _load_odoo(config_path):
     sys.path.insert(0, COMMUNITY)
     import odoo
@@ -375,7 +381,7 @@ def adapt_database(config_path, name, neutralize, reset):
             written = {}
             for key in IDENTITY_KEYS:
                 written[key] = str(_default_parameters[key]())
-                env["ir.config_parameter"].sudo().set_param(key, written[key])
+                param_setter(env["ir.config_parameter"].sudo())(key, written[key])
         odoo.modules.registry.Registry.delete(name)
     after = params()
     odoo.sql_db.close_all()

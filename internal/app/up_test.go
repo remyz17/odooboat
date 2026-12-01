@@ -216,10 +216,20 @@ func (e *resourceEngine) RemoveContainer(_ context.Context, id string) error {
 	return nil
 }
 
-func (e *resourceEngine) ExecContainer(_ context.Context, id string, req runtime.ExecRequest) (runtime.ExecResult, error) {
+// ExecContainer keeps Docker's semantics: a cancelled ctx stops waiting,
+// not the command, which still runs to its end.
+func (e *resourceEngine) ExecContainer(ctx context.Context, id string, req runtime.ExecRequest) (result runtime.ExecResult, err error) {
 	if err := e.injected("exec"); err != nil {
 		return runtime.ExecResult{}, err
 	}
+	if ctx.Err() != nil {
+		return runtime.ExecResult{}, ctx.Err()
+	}
+	defer func() {
+		if ctx.Err() != nil {
+			result, err = runtime.ExecResult{}, ctx.Err()
+		}
+	}()
 	if c := e.byID(id); c == nil || c.State != runtime.ContainerRunning {
 		return runtime.ExecResult{}, fmt.Errorf("container %s is not running", id)
 	}

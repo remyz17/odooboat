@@ -71,6 +71,8 @@ type pgFake struct {
 	createCrash    bool
 	// helperStarted, when set, is closed when the helper create starts.
 	helperStarted chan struct{}
+	// onScript, when set, sees every psql script before it applies.
+	onScript func(script string)
 
 	// sessions counts the backends of each database; every count query
 	// ends one, unless stuckSessions.
@@ -172,6 +174,9 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		call.script = string(script)
 	}
 	p.calls = append(p.calls, call)
+	if p.onScript != nil {
+		p.onScript(call.script)
+	}
 
 	if call.db != maintenanceDatabase {
 		d, ok := p.dbs[call.db]

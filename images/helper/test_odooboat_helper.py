@@ -392,5 +392,16 @@ class AdaptMain(unittest.TestCase):
         adapt.assert_called_once_with("/c", "x", False, True)
 
 
+class ParamSetter(unittest.TestCase):
+    def test_set_str_on_20(self):
+        # 20.0 removed set_param; its own init uses set_str.
+        model = mock.Mock(spec=["set_str"])
+        self.assertIs(helper.param_setter(model), model.set_str)
+
+    def test_set_param_before(self):
+        model = mock.Mock(spec=["set_param"])
+        self.assertIs(helper.param_setter(model), model.set_param)
+
+
 if __name__ == "__main__":
     unittest.main()
