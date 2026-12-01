@@ -313,6 +313,78 @@ def create_database(req, config_path, staging_role):
     return report
 
 
+IDENTITY_KEYS = ("database.secret", "database.uuid", "database.create_date", "web.base.url")
+
+
+# The random keys must differ from the source's; the others are
+# regenerated to values a source may already hold.
+RANDOM_IDENTITY_KEYS = ("database.secret", "database.uuid")
+
+
+def adapt_problems(before, after, neutralize, reset, neutralized_value, expected=None):
+    """Check what adapt was asked to do (ADR 0012 A1.2, A2.3). expected maps
+    each identity key to the value written."""
+    problems = []
+    if neutralize and str(neutralized_value).lower() != "true":
+        problems.append("database.is_neutralized is %s, expected true"
+                        % ("unset" if neutralized_value is None else neutralized_value))
+    if reset:
+        problems.extend("%s did not change" % k for k in RANDOM_IDENTITY_KEYS if before.get(k) == after.get(k))
+        for k in IDENTITY_KEYS:
+            if expected is not None and after.get(k) != expected.get(k):
+                problems.append("%s is %s, expected %s" % (k, after.get(k), expected.get(k)))
+    return problems
+
+
+def _load_odoo(config_path):
+    sys.path.insert(0, COMMUNITY)
+    import odoo
+    import odoo.api
+    import odoo.modules.registry
+    import odoo.sql_db
+    import odoo.tools
+
+    odoo.tools.config.parse_config(["-c", config_path])
+    odoo.tools.config["list_db"] = True
+    return odoo
+
+
+def adapt_database(config_path, name, neutralize, reset):
+    """Neutralize database name when asked, then give it a new identity
+    when asked, while it is still hidden from Odoo (ADR 0012 A1.1)."""
+    odoo = _load_odoo(config_path)
+    import odoo.modules.neutralize
+
+    def params():
+        with odoo.sql_db.db_connect(name).cursor() as cr:
+            cr.execute("SELECT key, value FROM ir_config_parameter WHERE key IN %s OR key = 'database.is_neutralized'",
+                       (IDENTITY_KEYS + ("database.is_neutralized",),))
+            return dict(cr.fetchall())
+
+    before = params()
+    written = None
+    if neutralize:
+        # On a cursor, before any registry loads, as Odoo's own restore does.
+        with odoo.sql_db.db_connect(name).cursor() as cr:
+            odoo.modules.neutralize.neutralize_database(cr)
+    if reset:
+        from odoo.addons.base.models.ir_config_parameter import _default_parameters
+        registry = odoo.modules.registry.Registry(name)
+        with registry.cursor() as cr:
+            env = odoo.api.Environment(cr, odoo.api.SUPERUSER_ID, {})
+            written = {}
+            for key in IDENTITY_KEYS:
+                written[key] = str(_default_parameters[key]())
+                env["ir.config_parameter"].sudo().set_param(key, written[key])
+        odoo.modules.registry.Registry.delete(name)
+    after = params()
+    odoo.sql_db.close_all()
+    problems = adapt_problems(before, after, neutralize, reset, after.get("database.is_neutralized"), written)
+    return {"protocol": PROTOCOL, "ok": not problems,
+            "neutralized": bool(neutralize) and not any(p.startswith("database.is_neutralized") for p in problems),
+            "problems": problems}
+
+
 def read_records(directory):
     """Read the dataset records of directory (ADR 0012 §3): name -> object,
     or None when the file is not a JSON object. Temporary files of a write
@@ -349,9 +421,21 @@ def main(argv=None):
     create_parser.add_argument("--staging-role", required=True)
     records_parser = commands.add_parser("records", help="read the dataset records of a directory")
     records_parser.add_argument("--dir", required=True)
+    adapt_parser = commands.add_parser("adapt", help="neutralize a dataset and give it a new identity")
+    adapt_parser.add_argument("--config", required=True)
+    adapt_parser.add_argument("--db", required=True)
+    adapt_parser.add_argument("--neutralize", action="store_true")
+    adapt_parser.add_argument("--reset-identity", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.command == "records":
+    if args.command == "adapt":
+        try:
+            report = adapt_database(args.config, args.db, args.neutralize, args.reset_identity)
+        except Exception as error:  # every failure is reported, never raised
+            report = {"protocol": PROTOCOL, "ok": False, "neutralized": False,
+                      "problems": ["adapt raised: %s: %s" % (type(error).__name__, error)]}
+        failed = not report["ok"]
+    elif args.command == "records":
         report = {"protocol": PROTOCOL, "records": read_records(args.dir)}
         failed = False
     elif args.command == "create":
