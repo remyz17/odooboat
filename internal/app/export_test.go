@@ -1,0 +1,187 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/remyz17/odooboat/internal/dataset/archive"
+	"github.com/remyz17/odooboat/internal/envspec"
+)
+
+func (f *lifecycleFixture) export(ctx context.Context, name, file string, force bool) (ExportDatabaseResult, error) {
+	return f.service.ExportDatabase(ctx, ExportDatabaseRequest{Selector: f.selector, Name: name, File: file, Force: force})
+}
+
+// leftovers lists the temporary export files in dir.
+func leftovers(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, _ := os.ReadDir(dir)
+	var out []string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".odooboat-") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+func TestExportDatabase(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+
+	t.Run("writes an Odoo zip", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+		fake.filestores["demo"] = true
+		dir := t.TempDir()
+		file := filepath.Join(dir, "demo.zip")
+		result, err := f.export(context.Background(), "demo", file, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := archive.DetectDatabase(file)
+		if err != nil || d.Format != archive.OdooZip || d.Manifest == nil || d.Manifest.MajorVersion != "18.0" {
+			t.Fatalf("detect = %+v, %v", d, err)
+		}
+		z, _ := archive.OpenOdooZip(file)
+		defer z.Close()
+		r, _ := z.DumpSQL()
+		dump, _ := io.ReadAll(r)
+		r.Close()
+		if !strings.Contains(string(dump), "-- dump of demo") {
+			t.Errorf("dump = %q", dump)
+		}
+		var out bytes.Buffer
+		if n, err := archive.WriteOdooZipFilestoreTar(&out, z.Filestore()); err != nil || n != 1 {
+			t.Errorf("filestore round trip: %d, %v", n, err)
+		}
+		if result.Files != 1 || result.Series != "18.0" || result.Size <= 0 || result.File != file {
+			t.Errorf("result = %+v", result)
+		}
+		if l := leftovers(t, dir); len(l) != 0 {
+			t.Errorf("leftovers %v", l)
+		}
+	})
+
+	t.Run("no filestore", func(t *testing.T) {
+		f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+		file := filepath.Join(t.TempDir(), "demo.zip")
+		result, err := f.export(context.Background(), "demo", file, false)
+		if err != nil || result.Files != 0 {
+			t.Fatalf("result %+v, err %v", result, err)
+		}
+		z, _ := archive.OpenOdooZip(file)
+		defer z.Close()
+		if len(z.Filestore()) != 0 {
+			t.Error("filestore entries in an export without filestore")
+		}
+	})
+
+	t.Run("existing file without force", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+		file := filepath.Join(t.TempDir(), "demo.zip")
+		os.WriteFile(file, []byte("old"), 0o644)
+		_, err := f.export(context.Background(), "demo", file, false)
+		if !errors.Is(err, ErrConflict) || Hint(err) != "add --force to overwrite it" {
+			t.Fatalf("err = %v (hint %q)", err, Hint(err))
+		}
+		if b, _ := os.ReadFile(file); string(b) != "old" || len(fake.calls) != 0 {
+			t.Errorf("content %q, calls %q", b, fake.order())
+		}
+	})
+
+	t.Run("force keeps the old content until done", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+		dir := t.TempDir()
+		file := filepath.Join(dir, "demo.zip")
+		os.WriteFile(file, []byte("old"), 0o644)
+		fake.dumpFail = true
+		if _, err := f.export(context.Background(), "demo", file, true); !errors.Is(err, ErrDatabase) {
+			t.Fatalf("err = %v", err)
+		}
+		if b, _ := os.ReadFile(file); string(b) != "old" || len(leftovers(t, dir)) != 0 {
+			t.Fatalf("content %q, leftovers %v", b, leftovers(t, dir))
+		}
+		fake.dumpFail = false
+		if _, err := f.export(context.Background(), "demo", file, true); err != nil {
+			t.Fatal(err)
+		}
+		if d, _ := archive.DetectDatabase(file); d.Format != archive.OdooZip {
+			t.Errorf("not replaced: %s", d.Format)
+		}
+	})
+
+	t.Run("failed dump or helper leaves nothing", func(t *testing.T) {
+		for name, set := range map[string]func(*pgFake){"dump": func(p *pgFake) { p.dumpFail = true }, "manifest": func(p *pgFake) { p.manifestFail = true }} {
+			fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+			set(fake)
+			dir := t.TempDir()
+			file := filepath.Join(dir, "demo.zip")
+			if _, err := f.export(context.Background(), "demo", file, false); !errors.Is(err, ErrDatabase) {
+				t.Errorf("%s: err = %v", name, err)
+			}
+			if _, err := os.Stat(file); err == nil || len(leftovers(t, dir)) != 0 {
+				t.Errorf("%s: file or leftovers remain", name)
+			}
+		}
+	})
+
+	t.Run("file is a directory, or its directory is missing", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, file := range []string{dir, filepath.Join(dir, "missing", "demo.zip")} {
+			fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+			_, err := f.export(context.Background(), "demo", file, true)
+			if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), filepath.Base(file)) && !strings.Contains(err.Error(), "missing") {
+				t.Errorf("%s: err = %v", file, err)
+			}
+			if len(fake.calls) != 0 {
+				t.Errorf("%s: calls %q", file, fake.order())
+			}
+		}
+	})
+
+	t.Run("database missing, not ready, or of another series", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			db    *fakeDatabase
+			class error
+		}{
+			"missing":   {nil, ErrDatabase},
+			"preparing": {&fakeDatabase{owner: envspec.StagingRole, allowConnections: true}, ErrDatabase},
+			"17.0":      {odooDatabase("17.0.1.3"), ErrIncompatibleData},
+		} {
+			dbs := map[string]*fakeDatabase{}
+			if tc.db != nil {
+				dbs["demo"] = tc.db
+			}
+			f.databases(dbs)
+			if _, err := f.export(context.Background(), "demo", filepath.Join(t.TempDir(), "demo.zip"), false); !errors.Is(err, tc.class) {
+				t.Errorf("%s: err = %v", name, err)
+			}
+		}
+	})
+}
+
+func TestExportDatabaseInterrupted(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+	ctx, cancel := context.WithCancel(context.Background())
+	fake.onScript = func(s string) {
+		if s == "pg_dump" {
+			cancel()
+		}
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "demo.zip")
+	if _, err := f.export(ctx, "demo", file, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(file); err == nil || len(leftovers(t, dir)) != 0 {
+		t.Fatal("file or leftovers remain")
+	}
+}

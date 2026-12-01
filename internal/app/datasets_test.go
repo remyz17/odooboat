@@ -2,6 +2,7 @@ package app
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -95,6 +96,8 @@ type pgFake struct {
 	loadFail        bool
 	// extracted lists the tar entries each filestore received.
 	extracted map[string][]string
+	// dumpFail and manifestFail make pg_dump and the helper manifest fail.
+	dumpFail, manifestFail bool
 }
 
 type adaptCall struct {
@@ -148,6 +151,29 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 		}
 		p.extracted[path.Base(dir)], p.filestores[path.Base(dir)] = names, true
 		return "", 0
+	}
+	if req.Cmd[0] == "pg_dump" {
+		db := req.Cmd[len(req.Cmd)-1]
+		p.calls = append(p.calls, sqlCall{db: db, script: "pg_dump"})
+		if p.onScript != nil {
+			p.onScript("pg_dump")
+		}
+		if p.dumpFail {
+			return "pg_dump: error: injected\n", 1
+		}
+		return "-- dump of " + db + "\nSET a;\n", 0
+	}
+	if req.Cmd[0] == "tar" && len(req.Cmd) > 3 && req.Cmd[1] == "-c" {
+		var buf bytes.Buffer
+		w := tar.NewWriter(&buf)
+		w.WriteHeader(&tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0o755})
+		if p.filestores[path.Base(req.Cmd[3])] {
+			w.WriteHeader(&tar.Header{Name: "./aa/", Typeflag: tar.TypeDir, Mode: 0o755})
+			w.WriteHeader(&tar.Header{Name: "./aa/x", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1})
+			w.Write([]byte("1"))
+		}
+		w.Close()
+		return buf.String(), 0
 	}
 	if req.Cmd[0] == "pg_restore" {
 		var db string
@@ -848,6 +874,12 @@ func (p *pgFake) session(req runtime.ExecRequest) (stdout, stderr string, code i
 	}
 	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "adapt") {
 		return p.helperAdapt(req)
+	}
+	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "manifest") {
+		if p.manifestFail {
+			return "", "Traceback\nRuntimeError: injected\n", 2
+		}
+		return `{"protocol":1,"ok":true,"manifest":{"major_version":"18.0","odoo_dump":"1"},"problems":[]}` + "\n", "", 0
 	}
 	out, code := p.exec(req)
 	if code != 0 {
