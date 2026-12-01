@@ -243,3 +243,72 @@ func TestCreateDatabasePasswordStaysOnStdin(t *testing.T) {
 		t.Error("record carries the password")
 	}
 }
+
+const createConfig = "  database:\n    name: demo\n    create:\n      modules: [sale]\n"
+
+func TestUpCreatesConfiguredDatabase(t *testing.T) {
+	t.Run("creates once, then keeps", func(t *testing.T) {
+		f := newLifecycle(t, newResourceEngine(t), createConfig)
+		fake := f.databases(map[string]*fakeDatabase{})
+		first := f.mustUp()
+		if len(fake.createRequests) != 1 || fmt.Sprint(fake.createRequests[0]["modules"]) != "[base sale]" {
+			t.Fatalf("helper requests = %v", fake.createRequests)
+		}
+		if first.Database == nil || *first.Database != (UpDatabase{Name: "demo", Action: ActionCreated, Series: "18.0"}) {
+			t.Fatalf("database = %+v", first.Database)
+		}
+		f.rewrite("  database:\n    name: demo\n    create:\n      modules: [crm]\n")
+		second := f.mustUp()
+		if len(fake.createRequests) != 1 {
+			t.Fatalf("second up called the helper again: %v", fake.createRequests)
+		}
+		if second.Database == nil || second.Database.Action != ActionKept {
+			t.Fatalf("second database = %+v", second.Database)
+		}
+	})
+
+	t.Run("in preparation is a conflict", func(t *testing.T) {
+		f := newLifecycle(t, newResourceEngine(t), createConfig)
+		fake := f.databases(map[string]*fakeDatabase{"demo": {owner: envspec.StagingRole, allowConnections: true}})
+		result, err := f.up(false)
+		if !errors.Is(err, ErrConflict) || Hint(err) != "odooboat db drop demo" || !strings.Contains(err.Error(), "in preparation") {
+			t.Fatalf("err = %v (hint %q)", err, Hint(err))
+		}
+		if result.URL == "" {
+			t.Error("the environment URL is lost")
+		}
+		if len(fake.createRequests) != 0 {
+			t.Error("helper called")
+		}
+	})
+
+	t.Run("closed is a conflict", func(t *testing.T) {
+		f := newLifecycle(t, newResourceEngine(t), createConfig)
+		f.databases(map[string]*fakeDatabase{"demo": {owner: envspec.PostgresUser}})
+		if _, err := f.up(false); !errors.Is(err, ErrConflict) || Hint(err) != "odooboat db drop demo" {
+			t.Fatalf("err = %v (hint %q)", err, Hint(err))
+		}
+	})
+
+	t.Run("without create, up reads no database", func(t *testing.T) {
+		f := newLifecycle(t, newResourceEngine(t), "  database:\n    name: demo\n")
+		fake := f.databases(map[string]*fakeDatabase{})
+		if result := f.mustUp(); result.Database != nil {
+			t.Errorf("database = %+v", result.Database)
+		}
+		if len(fake.calls) != 0 {
+			t.Errorf("psql calls = %v", fake.order())
+		}
+	})
+
+	t.Run("unset password variable fails before anything", func(t *testing.T) {
+		engine := newResourceEngine(t)
+		f := newLifecycle(t, engine, "  database:\n    name: demo\n    create:\n      password: {env: OB_TEST_PW_UNSET}\n")
+		if _, err := f.up(false); err == nil || !strings.Contains(err.Error(), "database.create.password") {
+			t.Fatalf("err = %v", err)
+		}
+		if len(engine.containers) != 0 {
+			t.Error("containers were created")
+		}
+	})
+}
