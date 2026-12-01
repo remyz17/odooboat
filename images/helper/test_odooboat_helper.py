@@ -138,9 +138,6 @@ class Ready(unittest.TestCase):
             self.assertEqual(helper.main(["ready", "--url", unavailable]), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 def request(**overrides):
     req = {"name": "demo", "modules": ["base"], "demo": False, "language": "en_US", "country": None,
@@ -339,3 +336,61 @@ class RunInstall(unittest.TestCase):
         self.assertEqual(helper.run_install(["odoo-bin"], popen=popen, set_handler=lambda sig, h: None), 0)
         self.assertNotIn("stderr", seen)
         self.assertEqual(seen.get("stdout"), subprocess.DEVNULL)
+
+
+KEYS = ("database.secret", "database.uuid", "database.create_date", "web.base.url")
+
+
+class AdaptProblems(unittest.TestCase):
+    before = {k: "old-" + k for k in KEYS}
+    after = {k: "new-" + k for k in KEYS}
+
+    def test_all_good(self):
+        self.assertEqual(helper.adapt_problems(self.before, self.after, True, True, "True", self.after), [])
+
+    def test_keys_unchanged(self):
+        # A source created by odooboat already has Odoo's default web.base.url,
+        # and create_date can fall in the same second: only the random keys
+        # must change; every key must hold what was written.
+        self.assertEqual(helper.adapt_problems(self.before, self.before, False, True, None, self.before),
+                         ["database.secret did not change", "database.uuid did not change"])
+
+    def test_written_value_not_kept(self):
+        expected = dict(self.after, **{"web.base.url": "http://localhost:8069"})
+        self.assertEqual(helper.adapt_problems(self.before, self.after, False, True, None, expected),
+                         ["web.base.url is new-web.base.url, expected http://localhost:8069"])
+
+    def test_not_neutralized(self):
+        self.assertEqual(helper.adapt_problems(self.before, self.after, True, False, None),
+                         ["database.is_neutralized is unset, expected true"])
+
+    def test_nothing_asked(self):
+        self.assertEqual(helper.adapt_problems(self.before, self.before, False, False, "false"), [])
+
+    def test_identity_keys(self):
+        self.assertEqual(helper.IDENTITY_KEYS, KEYS)
+
+
+class AdaptMain(unittest.TestCase):
+    def run_main(self, argv):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            code = helper.main(argv)
+        return code, json.loads(out.getvalue())
+
+    def test_exception_is_a_problem(self):
+        with mock.patch.object(helper, "adapt_database", side_effect=RuntimeError("boom")):
+            code, report = self.run_main(["adapt", "--config", "/c", "--db", "x", "--reset-identity"])
+        self.assertEqual((code, report), (1, {"protocol": 1, "ok": False, "neutralized": False,
+                                              "problems": ["adapt raised: RuntimeError: boom"]}))
+
+    def test_arguments(self):
+        ok = {"protocol": 1, "ok": True, "neutralized": False, "problems": []}
+        with mock.patch.object(helper, "adapt_database", return_value=ok) as adapt:
+            code, report = self.run_main(["adapt", "--config", "/c", "--db", "x", "--reset-identity"])
+        self.assertEqual((code, report), (0, ok))
+        adapt.assert_called_once_with("/c", "x", False, True)
+
+
+if __name__ == "__main__":
+    unittest.main()
