@@ -16,7 +16,8 @@ func newDBCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	cmd.AddCommand(newDBListCommand(deps, global), newDBCreateCommand(deps, global),
-		newDBCloneCommand(deps, global), newDBRestoreCommand(deps, global), newDBDropCommand(deps, global))
+		newDBCloneCommand(deps, global), newDBRestoreCommand(deps, global),
+		newDBExportCommand(deps, global), newDBDropCommand(deps, global))
 	return cmd
 }
 
@@ -189,4 +190,30 @@ func hostPath(deps Dependencies, p string) string {
 		return p
 	}
 	return filepath.Join(deps.WorkingDir, p)
+}
+
+func newDBExportCommand(deps Dependencies, global *globalFlags) *cobra.Command {
+	var force bool
+	cmd := &cobra.Command{
+		Use:   "export NAME FILE",
+		Short: "Write a database of the running environment and its filestore as an Odoo zip",
+		Long: "Write a database and its filestore as an Odoo zip, which odooboat db restore and\n" +
+			"Odoo's database manager read. Odoo stays usable during the export, so the\n" +
+			"filestore is read after the database snapshot, not frozen with it. An existing\n" +
+			"FILE is replaced only with --force, and only once the new file is complete.",
+		Args: exactArgs(2, "the database name and the file to write"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			result, err := deps.datasets().ExportDatabase(cmd.Context(), app.ExportDatabaseRequest{
+				Selector: global.selector(cmd, deps), Name: args[0], File: hostPath(deps, args[1]), Force: force,
+				Reporter: global.reporter(),
+			})
+			if err != nil {
+				return err
+			}
+			return global.print(deps, result, dbExportText(result), nil)
+		},
+	}
+	cmd.Flags().BoolVar(&force, "force", false, "replace an existing FILE")
+	addOverrideFlags(cmd)
+	return cmd
 }

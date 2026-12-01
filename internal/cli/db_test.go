@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +27,16 @@ type fakeDatasets struct {
 	createErr  error
 	clones     []app.CloneDatabaseRequest
 	cloneErr   error
+	exports    []app.ExportDatabaseRequest
+	exportErr  error
 	restores   []app.RestoreDatabaseRequest
 	restoreErr error
 	confirmed  []bool
+}
+
+func (f *fakeDatasets) ExportDatabase(_ context.Context, req app.ExportDatabaseRequest) (app.ExportDatabaseResult, error) {
+	f.exports = append(f.exports, req)
+	return app.ExportDatabaseResult{Environment: "default", Name: req.Name, File: req.File, Series: "18.0", Size: 12_300_000, Files: 42}, f.exportErr
 }
 
 // RestoreDatabase asks for confirmation when replacing, as the app does
@@ -392,5 +400,36 @@ func TestDBRestoreCommand(t *testing.T) {
 		if r := runDatasets(t, &fakeDatasets{restoreErr: err}, nil, "", "db", "restore", "prod", "backup.zip"); r.code != code {
 			t.Errorf("%v: exit %d, want %d", err, r.code, code)
 		}
+	}
+}
+
+func TestDBExportCommand(t *testing.T) {
+	fake := &fakeDatasets{}
+	r := runDatasets(t, fake, nil, "", "db", "export", "demo", "demo.zip", "--force")
+	if r.code != 0 || len(fake.exports) != 1 {
+		t.Fatalf("db export: exit %d, stderr %q", r.code, r.stderr)
+	}
+	if req := fake.exports[0]; req.Name != "demo" || !filepath.IsAbs(req.File) || filepath.Base(req.File) != "demo.zip" || !req.Force {
+		t.Fatalf("request = %+v", req)
+	}
+	lines := strings.Split(strings.TrimRight(r.stdout, "\n"), "\n")
+	var got []string
+	for _, l := range lines {
+		got = append(got, strings.Join(strings.Fields(l), " "))
+	}
+	if got[0] != "demo + exported" || !slices.Contains(got, "size 12 MB") || !slices.Contains(got, "files 42") ||
+		!slices.Contains(got, "series 18.0") || !strings.HasPrefix(got[1], "file /") {
+		t.Fatalf("text:\n%s", r.stdout)
+	}
+	r = runDatasets(t, &fakeDatasets{}, nil, "", "--output", "json", "db", "export", "demo", "demo.zip")
+	var decoded map[string]any
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &decoded) != nil || decoded["file"] == nil || decoded["size"] == nil {
+		t.Fatalf("json: exit %d, %q", r.code, r.stdout)
+	}
+	if r := runDatasets(t, &fakeDatasets{}, nil, "", "db", "export", "demo"); r.code != ExitUsage {
+		t.Errorf("one argument: exit %d", r.code)
+	}
+	if r := runDatasets(t, &fakeDatasets{exportErr: fmt.Errorf("%w: exists", app.ErrConflict)}, nil, "", "db", "export", "demo", "d.zip"); r.code != ExitConflict {
+		t.Errorf("conflict: exit %d", r.code)
 	}
 }

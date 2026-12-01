@@ -336,6 +336,9 @@ func amount(n int64, div float64) string {
 	return strconv.FormatFloat(v, 'f', 0, 64)
 }
 
+// Bytes words a size in decimal units: "12 MB".
+func Bytes(n int64) string { return transferText(n, 0) }
+
 // transferText words bytes: "48 MB", or "48/112 MB" when the total is
 // known, both in the total's unit.
 func transferText(current, total int64) string {
