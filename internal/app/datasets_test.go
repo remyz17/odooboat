@@ -57,21 +57,42 @@ type pgFake struct {
 	// testExit, when set, is the exit code of every test command, as when
 	// the check itself fails.
 	testExit int
+
+	// roles holds the cluster roles created by scripts.
+	roles map[string]bool
+	// recordContent holds what record writes received, by dataset.
+	recordContent map[string]string
+	// createRequests are the requests the helper create command received.
+	createRequests []map[string]any
+	// createProblems makes the helper report a failed creation after
+	// creating the database; createCrash makes it die without a report.
+	createProblems []string
+	createCrash    bool
+	// helperStarted, when set, is closed when the helper create starts.
+	helperStarted chan struct{}
 }
 
 func newPGFake(dbs map[string]*fakeDatabase) *pgFake {
-	return &pgFake{dbs: dbs, filestores: map[string]bool{}, records: map[string]bool{}}
+	return &pgFake{dbs: dbs, filestores: map[string]bool{}, records: map[string]bool{},
+		roles: map[string]bool{}, recordContent: map[string]string{}}
 }
 
 // databases installs a pgFake over dbs on the fixture's engine.
 func (f *lifecycleFixture) databases(dbs map[string]*fakeDatabase) *pgFake {
 	fake := newPGFake(dbs)
 	f.engine.execOutput = fake.exec
+	f.engine.sessionOutput = fake.session
 	return fake
 }
 
 func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 	if len(req.Cmd) == 0 {
+		return "", 0
+	}
+	if req.Cmd[0] == "sh" && len(req.Cmd) > 2 && req.Cmd[2] == recordWriteScript {
+		content, _ := io.ReadAll(req.Stdin)
+		name := req.Cmd[len(req.Cmd)-1]
+		p.recordContent[name], p.records[name] = string(content), true
 		return "", 0
 	}
 	switch req.Cmd[0] {
@@ -134,6 +155,14 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	}
 	if strings.Contains(script, "DROP DATABASE") {
 		delete(p.dbs, name)
+	}
+	if strings.Contains(script, "CREATE ROLE") {
+		p.roles[call.vars["role"]] = true
+	}
+	if strings.Contains(script, "OWNER TO") {
+		if d, ok := p.dbs[name]; ok {
+			d.owner = call.vars["owner"]
+		}
 	}
 	if failed {
 		return "ERROR: injected\n", 1
@@ -676,3 +705,47 @@ func snapshotState(t *testing.T, root string) string {
 	}
 	return strings.Join(files, "\n")
 }
+
+// session answers started sessions: the helper create command, or any
+// other command as exec answers it.
+func (p *pgFake) session(req runtime.ExecRequest) (stdout, stderr string, code int) {
+	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "create") {
+		return p.helperCreate(req)
+	}
+	out, code := p.exec(req)
+	if code != 0 {
+		return "", out, code
+	}
+	return out, "", 0
+}
+
+// helperCreate plays the helper create command: it creates the database
+// hidden with its filestore, as Odoo does, then reports.
+func (p *pgFake) helperCreate(req runtime.ExecRequest) (stdout, stderr string, code int) {
+	var request map[string]any
+	if req.Stdin != nil {
+		body, _ := io.ReadAll(req.Stdin)
+		_ = json.Unmarshal(body, &request)
+	}
+	p.createRequests = append(p.createRequests, request)
+	if p.helperStarted != nil {
+		close(p.helperStarted)
+	}
+	if p.createCrash {
+		return "", "Traceback (most recent call last):\nImportError: boom\n", 2
+	}
+	name, _ := request["name"].(string)
+	p.dbs[name] = &fakeDatabase{owner: envspec.StagingRole, allowConnections: true, latestVersion: ptr("18.0.1.3")}
+	p.filestores[name] = true
+	report := map[string]any{"protocol": 1, "ok": len(p.createProblems) == 0, "series": "18.0", "problems": p.createProblems}
+	if report["problems"] == nil {
+		report["problems"] = []string{}
+	}
+	out, _ := json.Marshal(report)
+	if len(p.createProblems) > 0 {
+		return string(out) + "\n", "odoo: CREATE DATABASE failed\n", 1
+	}
+	return string(out) + "\n", "", 0
+}
+
+func ptr[T any](v T) *T { return &v }

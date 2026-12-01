@@ -41,6 +41,10 @@ type resourceEngine struct {
 	// execOutput answers them, readiness probes answering probeExit when nil.
 	execCalls  []sessionCall
 	execOutput func(runtime.ExecRequest) (string, int)
+	// sessionOutput, when set, answers every started session: its output
+	// goes to the request's streams; nextSession, when set, still decides
+	// when and how the session exits.
+	sessionOutput func(runtime.ExecRequest) (stdout, stderr string, code int)
 	// failures makes the named calls fail (see failingCalls).
 	failures map[string]error
 }
