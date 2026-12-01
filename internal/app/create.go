@@ -97,6 +97,8 @@ type datasetRecord struct {
 	Odooboat    string             `json:"odooboat"`
 	Series      string             `json:"series"`
 	Neutralized *recordNeutralized `json:"neutralized"`
+	// Formats are the detected formats of a restore's files.
+	Formats []string `json:"formats,omitempty"`
 }
 
 type recordOrigin struct {

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -85,6 +86,15 @@ type pgFake struct {
 	adaptProblems []string
 	adaptCrash    bool
 	adaptStarted  chan struct{}
+
+	// loads records what each ob-restore- database was loaded with;
+	// restoredVersion is the base version a load sets ("none": not Odoo);
+	// loadFail makes a load fail.
+	loads           map[string]string
+	restoredVersion string
+	loadFail        bool
+	// extracted lists the tar entries each filestore received.
+	extracted map[string][]string
 }
 
 type adaptCall struct {
@@ -94,7 +104,8 @@ type adaptCall struct {
 
 func newPGFake(dbs map[string]*fakeDatabase) *pgFake {
 	return &pgFake{dbs: dbs, filestores: map[string]bool{}, records: map[string]bool{},
-		roles: map[string]bool{}, recordContent: map[string]string{}, sessions: map[string]int{}}
+		roles: map[string]bool{}, recordContent: map[string]string{}, sessions: map[string]int{},
+		loads: map[string]string{}, extracted: map[string][]string{}}
 }
 
 // databases installs a pgFake over dbs on the fixture's engine.
@@ -120,6 +131,46 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 		}
 		out, _ := json.Marshal(map[string]any{"protocol": 1, "records": records})
 		return string(out) + "\n", 0
+	}
+	if req.Cmd[0] == "sh" && len(req.Cmd) > 2 && req.Cmd[2] == filestoreExtractScript {
+		dir := req.Cmd[len(req.Cmd)-1]
+		r := tar.NewReader(req.Stdin)
+		var names []string
+		for {
+			h, err := r.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return "tar: " + err.Error() + "\n", 2
+			}
+			names = append(names, h.Name)
+		}
+		p.extracted[path.Base(dir)], p.filestores[path.Base(dir)] = names, true
+		return "", 0
+	}
+	if req.Cmd[0] == "pg_restore" {
+		var db string
+		if i := slices.Index(req.Cmd, "-d"); i >= 0 {
+			db = req.Cmd[i+1]
+		}
+		body, _ := io.ReadAll(req.Stdin)
+		p.calls = append(p.calls, sqlCall{db: db, script: "pg_restore"})
+		if p.onScript != nil {
+			p.onScript("pg_restore")
+		}
+		return p.load(db, string(body))
+	}
+	if req.Cmd[0] == "mv" {
+		if p.failOn != "" && strings.Contains(strings.Join(req.Cmd, " ")+" ", p.failOn) {
+			return "mv: injected failure\n", 1
+		}
+		src, dst := path.Base(req.Cmd[len(req.Cmd)-2]), path.Base(req.Cmd[len(req.Cmd)-1])
+		if p.filestores[src] {
+			delete(p.filestores, src)
+			p.filestores[dst] = true
+		}
+		return "", 0
 	}
 	if req.Cmd[0] == "sh" && len(req.Cmd) > 2 && req.Cmd[2] == recordWriteScript {
 		content, _ := io.ReadAll(req.Stdin)
@@ -184,6 +235,9 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 			return "psql: error: FATAL: database \"" + call.db + "\" does not exist or does not allow connections\n", 2
 		}
 	}
+	if strings.HasPrefix(call.db, "ob-restore-") && strings.HasPrefix(call.script, "\\restrict ") {
+		return p.load(call.db, call.script)
+	}
 	script := call.script
 	failed := false
 	if p.failOn != "" {
@@ -200,12 +254,19 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	if strings.Contains(script, "DROP DATABASE") {
 		delete(p.dbs, name)
 	}
+	if strings.Contains(script, "RENAME TO") {
+		from, to := call.vars["from"], call.vars["to"]
+		p.dbs[to] = p.dbs[from]
+		delete(p.dbs, from)
+	}
 	if strings.Contains(script, "ALLOW_CONNECTIONS true") {
 		if d, ok := p.dbs[name]; ok {
 			d.allowConnections = true
 		}
 	}
-	if strings.Contains(script, "TEMPLATE") {
+	if strings.Contains(script, "TEMPLATE template0") {
+		p.dbs[name] = &fakeDatabase{owner: call.vars["role"], allowConnections: true}
+	} else if strings.Contains(script, "TEMPLATE") {
 		source, target := call.vars["source"], call.vars["target"]
 		src, ok := p.dbs[source]
 		if !ok || src.allowConnections || p.sessions[source] > 0 {
@@ -881,4 +942,22 @@ func (p *pgFake) helperAdapt(req runtime.ExecRequest) (stdout, stderr string, co
 		return string(out) + "\n", "odoo: adapt failed\n", 1
 	}
 	return string(out) + "\n", "", 0
+}
+
+// load plays psql or pg_restore loading an ob-restore- database.
+func (p *pgFake) load(db, body string) (string, int) {
+	p.loads[db] = body
+	if p.loadFail {
+		return "psql:<stdin>:12: ERROR:  injected\n", 3
+	}
+	if d, ok := p.dbs[db]; ok {
+		switch p.restoredVersion {
+		case "none":
+		case "":
+			d.latestVersion = ptr("18.0.1.3")
+		default:
+			d.latestVersion = ptr(p.restoredVersion)
+		}
+	}
+	return "", 0
 }
