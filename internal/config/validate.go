@@ -327,21 +327,7 @@ func validateOdoo(c *collector, ref docRef, prefix string, settings *OdooSetting
 		return
 	}
 	validateSource(c, ref, prefix+".source", settings.Source)
-	if secret := settings.MasterPassword; secret != nil {
-		authored := prefix + ".masterPassword"
-		switch {
-		case secret.Env == "" && secret.Literal == "":
-			c.addField(ErrAuthored, FieldOdooMasterPassword, ref.ref(authored),
-				"master password must set exactly one of \"env\" or \"literal\"", "", "")
-		case secret.Env != "" && secret.Literal != "":
-			c.addField(ErrAuthored, FieldOdooMasterPassword, ref.ref(authored),
-				"master password must set exactly one of \"env\" or \"literal\"", "",
-				"prefer \"env\" so the secret stays out of source control")
-		case secret.Env != "" && !envVarRe.MatchString(secret.Env):
-			c.addField(ErrAuthored, FieldOdooMasterPassword, ref.ref(authored+".env"),
-				"environment variable names must be uppercase", secret.Env, "")
-		}
-	}
+	validateSecretRef(c, ref, FieldOdooMasterPassword, prefix+".masterPassword", settings.MasterPassword, "master password")
 
 	for _, key := range sortedKeys(settings.Options) {
 		authored := prefix + ".options." + key
@@ -363,6 +349,12 @@ func validateResolved(cfg ResolvedConfig, prov Provenance, user *loaded[UserDocu
 	c := &collector{}
 	validateCombination(c, cfg, prov, matrix, seriesKnown)
 	validateResolvedSource(c, cfg.Odoo.Source, prov)
+	if cfg.Database.Create != nil && cfg.Database.Name == "" {
+		// The rule binds two fields that layers may set apart, so it is
+		// checked once resolved; the class stays authored, as the fix is.
+		c.addField(ErrAuthored, FieldDatabaseCreate, prov[FieldDatabaseCreate].Winner,
+			"database.create needs database.name", "", "set database.name to the database up should create")
+	}
 
 	if cfg.RuntimeConnection.Name == "" {
 		c.addField(ErrResolved, FieldRuntimeConnection, prov[FieldProjectName].Winner,
@@ -477,4 +469,24 @@ func keySet[V any](m map[string]V) map[string]struct{} {
 		set[key] = struct{}{}
 	}
 	return set
+}
+
+// validateSecretRef checks an authored secret reference; what names it in
+// messages.
+func validateSecretRef(c *collector, ref docRef, field FieldPath, authored string, secret *SecretRef, what string) {
+	if secret == nil {
+		return
+	}
+	switch {
+	case secret.Env == "" && secret.Literal == "":
+		c.addField(ErrAuthored, field, ref.ref(authored),
+			what+" must set exactly one of \"env\" or \"literal\"", "", "")
+	case secret.Env != "" && secret.Literal != "":
+		c.addField(ErrAuthored, field, ref.ref(authored),
+			what+" must set exactly one of \"env\" or \"literal\"", "",
+			"prefer \"env\" so the secret stays out of source control")
+	case secret.Env != "" && !envVarRe.MatchString(secret.Env):
+		c.addField(ErrAuthored, field, ref.ref(authored+".env"),
+			"environment variable names must be uppercase", secret.Env, "")
+	}
 }

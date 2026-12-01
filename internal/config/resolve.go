@@ -158,7 +158,19 @@ func resolveSources(sources Sources, patch InvocationPatch) (Result, error) {
 	if localEnvOverlay != nil {
 		database.apply(databaseName(localEnvOverlay.Database), localRef.ref(envPrefix+".database.name"))
 	}
-	cfg.Database = ResolvedDatabase{Name: database.value}
+	create := &scalarBuilder[*DatabaseCreate]{prov: prov, field: FieldDatabaseCreate}
+	create.apply(databaseCreate(project.doc.Project.Database), projectRef.ref("project.database.create"))
+	if envOverlay != nil {
+		create.apply(databaseCreate(envOverlay.Database), envRef.ref(envPrefix+".database.create"))
+	}
+	if local != nil {
+		create.apply(databaseCreate(local.doc.Project.Database), localRef.ref("project.database.create"))
+	}
+	if localEnvOverlay != nil {
+		create.apply(databaseCreate(localEnvOverlay.Database), localRef.ref(envPrefix+".database.create"))
+	}
+	cfg.Database = ResolvedDatabase{Name: database.value, Create: resolveDatabaseCreate(create.value)}
+	prov.markSecret(FieldDatabaseCreate)
 
 	cfg.Unsupported = []Dimension{}
 	if seriesKnown {
@@ -437,12 +449,20 @@ func (b *secretBuilder) apply(ref *SecretRef, src SourceRef) {
 	if ref == nil {
 		return
 	}
-	if ref.Env != "" {
-		b.value = newEnvSecret(ref.Env)
-	} else {
-		b.value = newLiteralSecret(ref.Literal)
-	}
+	b.value = secretOf(ref)
 	b.prov.record(FieldOdooMasterPassword, src)
+}
+
+// secretOf resolves an authored reference; nil is no secret.
+func secretOf(ref *SecretRef) ResolvedSecret {
+	switch {
+	case ref == nil:
+		return ResolvedSecret{}
+	case ref.Env != "":
+		return newEnvSecret(ref.Env)
+	default:
+		return newLiteralSecret(ref.Literal)
+	}
 }
 
 // sourceBuilder replaces each Odoo source entry as a whole: mixing the path of
@@ -581,4 +601,29 @@ func databaseName(settings *DatabaseSettings) *string {
 		return nil
 	}
 	return settings.Name
+}
+
+// databaseCreate is the authored create mapping of a database section, nil
+// when absent.
+func databaseCreate(settings *DatabaseSettings) **DatabaseCreate {
+	if settings == nil || settings.Create == nil {
+		return nil
+	}
+	return &settings.Create
+}
+
+func resolveDatabaseCreate(c *DatabaseCreate) *ResolvedDatabaseCreate {
+	if c == nil {
+		return nil
+	}
+	deref := func(s *string) string {
+		if s == nil {
+			return ""
+		}
+		return *s
+	}
+	return &ResolvedDatabaseCreate{
+		Modules: append([]string(nil), c.Modules...), Demo: c.Demo != nil && *c.Demo,
+		Language: deref(c.Language), Country: deref(c.Country), Login: deref(c.Login), Password: secretOf(c.Password),
+	}
 }

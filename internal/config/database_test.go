@@ -1,9 +1,11 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -120,8 +122,16 @@ func TestValidateDatabaseName(t *testing.T) {
 		{name: "local environment", project: projectWith("", ""),
 			local: "schema: 1\nenvironments:\n  dev:\n    database:\n      name: ob-test-2\n",
 			class: ErrAuthored, path: LocalFileName + ":5:7", want: `reserved prefix "ob-test-"`},
-		{name: "create arrives with step 2", project: projectWith("  database:\n    create: {}\n", ""),
-			class: ErrDecode, want: `unknown field "create"`},
+		{name: "create without name", project: projectWith("  database:\n    create: {}\n", ""),
+			class: ErrAuthored, want: "database.create needs database.name"},
+		{name: "create module rule", project: projectWith("  database:\n    name: demo\n    create:\n      modules: [Sale-Mod]\n", ""),
+			class: ErrAuthored, want: "module names must match ^[a-z0-9_]+$"},
+		{name: "create country", project: projectWith("  database:\n    name: demo\n    create:\n      country: BEL\n", ""),
+			class: ErrAuthored, want: "country must be two letters"},
+		{name: "create password empty", project: projectWith("  database:\n    name: demo\n    create:\n      password: {}\n", ""),
+			class: ErrAuthored, want: `password must set exactly one of "env" or "literal"`},
+		{name: "create password env case", project: projectWith("  database:\n    name: demo\n    create:\n      password: {env: lower}\n", ""),
+			class: ErrAuthored, want: "environment variable names must be uppercase"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := resolveWithLocal(t, tc.project, tc.local, "")
@@ -135,5 +145,77 @@ func TestValidateDatabaseName(t *testing.T) {
 				t.Errorf("err = %v, want path %q", err, tc.path)
 			}
 		})
+	}
+}
+
+func TestValidateDatabaseCreateWithName(t *testing.T) {
+	if _, err := resolveWithLocal(t, projectWith("  database:\n    name: demo\n    create: {}\n", ""), "", ""); err != nil {
+		t.Fatalf("create with name: %v", err)
+	}
+}
+
+func TestResolveDatabaseCreate(t *testing.T) {
+	project := projectWith("  database:\n    name: demo\n    create:\n      modules: [sale]\n      demo: true\n",
+		"environments:\n  staging:\n    database:\n      create:\n        language: fr_FR\n")
+	for _, tc := range []struct {
+		name, project, local, env string
+		want                      *ResolvedDatabaseCreate
+		winner                    SourceKind
+	}{
+		{name: "not authored", project: projectWith("  database:\n    name: demo\n", "")},
+		{name: "project", project: project, want: &ResolvedDatabaseCreate{Modules: []string{"sale"}, Demo: true}, winner: SourceProject},
+		{name: "environment overlay replaces the whole mapping", project: project, env: "staging",
+			want: &ResolvedDatabaseCreate{Language: "fr_FR"}, winner: SourceEnvironment},
+		{name: "local environment overlay wins", project: project, env: "staging",
+			local: "schema: 1\nenvironments:\n  staging:\n    database:\n      create:\n        login: jdoe\n",
+			want:  &ResolvedDatabaseCreate{Login: "jdoe"}, winner: SourceLocal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := resolveWithLocal(t, tc.project, tc.local, tc.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := result.Config.Database.Create
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("create = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatal("create = nil")
+			}
+			if !slices.Equal(got.Modules, tc.want.Modules) || got.Demo != tc.want.Demo || got.Language != tc.want.Language ||
+				got.Country != tc.want.Country || got.Login != tc.want.Login {
+				t.Errorf("create = %+v, want %+v", *got, *tc.want)
+			}
+			if k := result.Provenance[FieldDatabaseCreate].Winner.Kind; k != tc.winner {
+				t.Errorf("provenance kind = %q, want %q", k, tc.winner)
+			}
+		})
+	}
+}
+
+func TestDatabaseCreatePasswordRedacted(t *testing.T) {
+	result, err := resolveWithLocal(t, projectWith("  database:\n    name: demo\n    create:\n      password: {literal: hunter2}\n", ""), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := result.Config.Database.Create.Password.Value(); !ok || v != "hunter2" {
+		t.Fatalf("password value = %q, %v", v, ok)
+	}
+	got, ok := result.Config.Lookup(FieldDatabaseCreate)
+	if !ok || strings.Contains(got, "hunter2") || !strings.Contains(got, "password="+RedactedPlaceholder) {
+		t.Errorf("Lookup(database.create) = %q, %v", got, ok)
+	}
+	out, err := json.Marshal(result.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "hunter2") {
+		t.Errorf("config JSON leaks the password: %s", out)
+	}
+	if _, ok := result.Provenance[FieldDatabaseCreate]; !ok {
+		t.Error("no provenance for database.create")
 	}
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -29,9 +30,28 @@ func ReservedDatabasePrefix(name string) string {
 	return ""
 }
 
+// moduleNameRe is the shape of an Odoo module (technical) name.
+var moduleNameRe = regexp.MustCompile(`^[a-z0-9_]+$`)
+
+// ModuleNameRule is the rule as error messages state it.
+const ModuleNameRule = `^[a-z0-9_]+$`
+
+// ValidModuleName reports whether name can name an Odoo module.
+func ValidModuleName(name string) bool { return moduleNameRe.MatchString(name) }
+
+var countryRe = regexp.MustCompile(`^[A-Za-z]{2}$`)
+
+// ValidCountry reports whether code has the shape of a country code; Odoo
+// checks that it exists.
+func ValidCountry(code string) bool { return countryRe.MatchString(code) }
+
 // validateDatabase checks an authored database section.
 func validateDatabase(c *collector, ref docRef, authored string, settings *DatabaseSettings) {
-	if settings == nil || settings.Name == nil {
+	if settings == nil {
+		return
+	}
+	validateDatabaseCreate(c, ref, authored+".create", settings.Create)
+	if settings.Name == nil {
 		return
 	}
 	name := *settings.Name
@@ -44,4 +64,24 @@ func validateDatabase(c *collector, ref docRef, authored string, settings *Datab
 			"database name must not start with the reserved prefix \""+ReservedDatabasePrefix(name)+"\"", name,
 			"ob-test- and ob-restore- name throwaway and in-progress datasets")
 	}
+}
+
+// validateDatabaseCreate checks an authored create mapping. That a name
+// exists is checked on the resolved configuration, since the two may come
+// from different layers.
+func validateDatabaseCreate(c *collector, ref docRef, authored string, create *DatabaseCreate) {
+	if create == nil {
+		return
+	}
+	for i, m := range create.Modules {
+		if !ValidModuleName(m) {
+			c.addField(ErrAuthored, FieldDatabaseCreate, ref.ref(authored+".modules["+strconv.Itoa(i)+"]"),
+				"module names must match "+ModuleNameRule, m, "")
+		}
+	}
+	if create.Country != nil && !ValidCountry(*create.Country) {
+		c.addField(ErrAuthored, FieldDatabaseCreate, ref.ref(authored+".country"),
+			"country must be two letters, such as BE", *create.Country, "")
+	}
+	validateSecretRef(c, ref, FieldDatabaseCreate, authored+".password", create.Password, "password")
 }
