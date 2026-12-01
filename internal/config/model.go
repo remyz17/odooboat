@@ -44,6 +44,7 @@ const (
 	FieldOdooCommunity      FieldPath = "odoo.source.community"
 	FieldOdooEnterprise     FieldPath = "odoo.source.enterprise"
 	FieldDatabaseName       FieldPath = "database.name"
+	FieldDatabaseCreate     FieldPath = "database.create"
 	// FieldUnsupported is derived from the resolved combination, never authored.
 	FieldUnsupported FieldPath = "unsupported"
 )
@@ -146,10 +147,22 @@ type SecretRef struct {
 	Literal string `yaml:"literal"`
 }
 
-// DatabaseSettings selects the environment's default database (ADR 0012
-// §10). create arrives with database creation.
+// DatabaseSettings selects the environment's default database and how up
+// creates it (ADR 0012 §10).
 type DatabaseSettings struct {
-	Name *string `yaml:"name"`
+	Name   *string         `yaml:"name"`
+	Create *DatabaseCreate `yaml:"create"`
+}
+
+// DatabaseCreate is replaced as a whole between layers. Absent fields take
+// the defaults of ADR 0012 §5, applied by the operation, not here.
+type DatabaseCreate struct {
+	Modules  []string   `yaml:"modules"`
+	Demo     *bool      `yaml:"demo"`
+	Language *string    `yaml:"language"`
+	Country  *string    `yaml:"country"`
+	Login    *string    `yaml:"login"`
+	Password *SecretRef `yaml:"password"`
 }
 
 type EnvironmentOverlay struct {
@@ -285,7 +298,37 @@ func (l *ResolvedSourceLocation) describe() string {
 
 // ResolvedDatabase is empty when no default database is configured.
 type ResolvedDatabase struct {
-	Name string `yaml:"name,omitempty" json:"name,omitempty"`
+	Name   string                  `yaml:"name,omitempty" json:"name,omitempty"`
+	Create *ResolvedDatabaseCreate `yaml:"create,omitempty" json:"create,omitempty"`
+}
+
+// ResolvedDatabaseCreate is the authored database.create, without defaults.
+type ResolvedDatabaseCreate struct {
+	Modules  []string       `yaml:"modules" json:"modules"`
+	Demo     bool           `yaml:"demo" json:"demo"`
+	Language string         `yaml:"language,omitempty" json:"language,omitempty"`
+	Country  string         `yaml:"country,omitempty" json:"country,omitempty"`
+	Login    string         `yaml:"login,omitempty" json:"login,omitempty"`
+	Password ResolvedSecret `yaml:"password" json:"password"`
+}
+
+// describe renders the fields that are set, the password as metadata only.
+func (c *ResolvedDatabaseCreate) describe() string {
+	if c == nil {
+		return ""
+	}
+	parts := []string{}
+	if len(c.Modules) > 0 {
+		parts = append(parts, "modules="+strings.Join(c.Modules, ","))
+	}
+	parts = append(parts, "demo="+strconv.FormatBool(c.Demo))
+	for _, kv := range [][2]string{{"language", c.Language}, {"country", c.Country}, {"login", c.Login},
+		{"password", describeSecret(c.Password)}} {
+		if kv[1] != "" {
+			parts = append(parts, kv[0]+"="+kv[1])
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 type ResolvedPreferences struct {
@@ -313,6 +356,8 @@ func (c ResolvedConfig) Lookup(field FieldPath) (string, bool) {
 		return c.BaseImage, true
 	case FieldDatabaseName:
 		return c.Database.Name, true
+	case FieldDatabaseCreate:
+		return c.Database.Create.describe(), true
 	case FieldOdooCommunity:
 		return c.Odoo.Source.Community.describe(), true
 	case FieldOdooEnterprise:
