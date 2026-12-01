@@ -13,6 +13,12 @@ prints a JSON report and exits 1 when a check fails.
 
 makes one request from inside the container and prints a JSON report; it
 exits 1 when the server is not ready yet. The caller polls (ADR 0009 §5).
+
+    python -I odooboat_helper.py create --config CONF --staging-role ROLE < request.json
+
+creates a database owned by ROLE until odooboat publishes it, verifies it,
+installs the requested modules, and prints a JSON report; it exits 1 when
+the database is not what was requested (ADR 0012 §5, A2, A3).
 """
 
 import argparse
@@ -116,6 +122,147 @@ def ready(url, timeout=5.0):
     return report
 
 
+def series_of(latest_version):
+    """The series of a module version: its first two components."""
+    parts = (latest_version or "").split(".")
+    return "%s.%s" % (parts[0], parts[1]) if len(parts) >= 2 else ""
+
+
+def creation_call(db_module):
+    """Pick the creation function the series offers (ADR 0012 A2.1).
+
+    20.0 has odoo.modules.db.create with keyword-only arguments; 16.0 to
+    19.0 have odoo.service.db.exp_create_database. Return the module that
+    holds _create_empty_database and a call taking (name, request).
+    """
+    if hasattr(db_module, "create"):
+        def call(name, req):
+            return db_module.create(name, demo=req["demo"], user_login=req["login"],
+                                    user_password=req["password"], lang=req["language"],
+                                    country_code=req["country"])
+    else:
+        def call(name, req):
+            return db_module.exp_create_database(name, req["demo"], req["language"], req["password"],
+                                                 req["login"], req["country"])
+    return db_module, call
+
+
+def hide_on_create(module, hide):
+    """Run hide(name) right after Odoo's own CREATE DATABASE (ADR 0012 A3)."""
+    original = module._create_empty_database
+
+    def create_empty_database(name, *args, **kwargs):
+        result = original(name, *args, **kwargs)
+        hide(name)
+        return result
+
+    module._create_empty_database = create_empty_database
+
+
+def creation_problems(req, state):
+    """Compare a created database with its request (ADR 0012 A2.2)."""
+    problems = []
+    base_state, base_demo, _ = state["base"]
+    if base_state != "installed":
+        problems.append("base is %s, expected installed" % base_state)
+    if bool(base_demo) != bool(req["demo"]):
+        problems.append("demo data is %s, expected %s" % ("on" if base_demo else "off", "on" if req["demo"] else "off"))
+    if state["login"] != req["login"]:
+        problems.append("admin login is %r, expected %r" % (state["login"], req["login"]))
+    if req["language"] not in state["active_langs"]:
+        problems.append("language %s is not active" % req["language"])
+    elif state["admin_lang"] != req["language"]:
+        problems.append("admin language is %s, expected %s" % (state["admin_lang"], req["language"]))
+    country = req.get("country")
+    if country and (state["country"] or "").upper() != country.upper():
+        problems.append("company country is %s, expected %s" % (state["country"] or "none", country))
+    return problems
+
+
+def module_problems(requested, states):
+    """Name each requested module that is not installed; Odoo exits 0 for an
+    unknown module name, so only the state counts."""
+    return ["module %s is %s, expected installed" % (m, states.get(m, "unknown"))
+            for m in requested if m != "base" and states.get(m) != "installed"]
+
+
+def _tail(text, lines=50):
+    return "\n".join(text.splitlines()[-lines:])
+
+
+def create_database(req, config_path, staging_role):
+    """Create, verify and complete database req["name"]; never drops it."""
+    sys.path.insert(0, COMMUNITY)
+    import odoo
+    import odoo.api
+    import odoo.modules.registry
+    import odoo.sql_db
+    import odoo.tools
+    from psycopg2 import sql
+
+    config = odoo.tools.config
+    config.parse_config(["-c", config_path])
+    # exp_create_database refuses to run without it; this process only.
+    config["list_db"] = True
+    try:
+        import odoo.modules.db as db_module
+        if not hasattr(db_module, "create"):
+            raise ImportError
+    except ImportError:
+        import odoo.service.db as db_module
+    module, call = creation_call(db_module)
+
+    def hide(name):
+        db = odoo.sql_db.db_connect(config.get("db_system") or "postgres")
+        with db.cursor() as cr:
+            cr._cnx.autocommit = True
+            cr.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(name), sql.Identifier(staging_role)))
+
+    hide_on_create(module, hide)
+    name = req["name"]
+    call(name, req)
+
+    def read_state():
+        registry = odoo.modules.registry.Registry(name)
+        with registry.cursor() as cr:
+            env = odoo.api.Environment(cr, odoo.api.SUPERUSER_ID, {})
+            base = env["ir.module.module"].search([("name", "=", "base")])
+            admin = env.ref("base.user_admin")
+            company = env.ref("base.main_company")
+            cr.execute("SELECT name, state FROM ir_module_module")
+            states = dict(cr.fetchall())
+            current = {
+                "base": (base.state, base.demo, base.latest_version),
+                "login": admin.login, "admin_lang": admin.lang,
+                "active_langs": env["res.lang"].search([]).mapped("code"),
+                "country": company.country_id.code or None,
+            }
+        return current, states
+
+    current, _ = read_state()
+    report = {"protocol": PROTOCOL, "ok": False, "series": series_of(current["base"][2]), "problems": []}
+    problems = report["problems"]
+    problems.extend(creation_problems(req, current))
+    extra = [m for m in req["modules"] if m != "base"]
+    if not problems and (extra or req["odoo_args"]):
+        # A separate process, as an operator would run it; the registry of
+        # this one is not reused.
+        odoo.sql_db.close_db(name)
+        odoo.modules.registry.Registry.delete(name)
+        install = subprocess.run(
+            [sys.executable, os.path.join(COMMUNITY, "odoo-bin"), "-c", config_path, "-d", name,
+             "-i", ",".join(req["modules"]), "--stop-after-init", "--no-http"] + list(req["odoo_args"]),
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if install.returncode != 0:
+            sys.stderr.write(_tail(install.stderr) + "\n")
+            problems.append("module installation exited %d" % install.returncode)
+        _, states = read_state()
+        problems.extend(module_problems(req["modules"], states))
+    odoo.sql_db.close_all()
+    report["ok"] = not problems
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="odooboat_helper")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -125,9 +272,19 @@ def main(argv=None):
     ready_parser = commands.add_parser("ready", help="probe an HTTP endpoint once")
     ready_parser.add_argument("--url", required=True)
     ready_parser.add_argument("--timeout", type=float, default=5.0)
+    create_parser = commands.add_parser("create", help="create a dataset; the request is JSON on stdin")
+    create_parser.add_argument("--config", required=True)
+    create_parser.add_argument("--staging-role", required=True)
     args = parser.parse_args(argv)
 
-    if args.command == "ready":
+    if args.command == "create":
+        try:
+            report = create_database(json.load(sys.stdin), args.config, args.staging_role)
+        except Exception as error:  # every failure is reported, never raised
+            report = {"protocol": PROTOCOL, "ok": False, "series": "",
+                      "problems": ["creation raised: %s: %s" % (type(error).__name__, error)]}
+        failed = not report["ok"]
+    elif args.command == "ready":
         report = ready(args.url, args.timeout)
         failed = not report["ready"]
     else:

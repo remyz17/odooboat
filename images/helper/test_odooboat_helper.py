@@ -3,10 +3,13 @@
     python -I -m unittest discover -s /path/to/images/helper
 """
 
+import io
+import json
 import os
 import stat
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -135,3 +138,113 @@ class Ready(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def request(**overrides):
+    req = {"name": "demo", "modules": ["base"], "demo": False, "language": "en_US", "country": None,
+           "login": "admin", "password": "pw", "odoo_args": []}
+    req.update(overrides)
+    return req
+
+
+def state(**overrides):
+    s = {"base": ("installed", False, "18.0.1.3"), "login": "admin", "admin_lang": "en_US",
+         "active_langs": ["en_US"], "country": None}
+    s.update(overrides)
+    return s
+
+
+class CreationCall(unittest.TestCase):
+    def test_service_shape(self):
+        service = mock.Mock(spec=["exp_create_database", "_create_empty_database"])
+        module, call = helper.creation_call(service)
+        self.assertIs(module, service)
+        call("demo", request())
+        service.exp_create_database.assert_called_once_with("demo", False, "en_US", "pw", "admin", None)
+
+    def test_modules_shape(self):
+        modules = mock.Mock(spec=["create", "exp_create_database", "_create_empty_database"])
+        _, call = helper.creation_call(modules)
+        call("demo", request(country="BE"))
+        modules.create.assert_called_once_with("demo", demo=False, user_login="admin", user_password="pw",
+                                               lang="en_US", country_code="BE")
+        modules.exp_create_database.assert_not_called()
+
+
+class HideOnCreate(unittest.TestCase):
+    def test_hides_after_the_original(self):
+        calls = []
+        module = types.SimpleNamespace(_create_empty_database=lambda name: calls.append(("create", name)))
+        helper.hide_on_create(module, lambda name: calls.append(("hide", name)))
+        module._create_empty_database("x")
+        self.assertEqual(calls, [("create", "x"), ("hide", "x")])
+
+    def test_failed_original_is_not_hidden(self):
+        hidden = []
+
+        def boom(name):
+            raise RuntimeError("exists")
+
+        module = types.SimpleNamespace(_create_empty_database=boom)
+        helper.hide_on_create(module, hidden.append)
+        with self.assertRaises(RuntimeError):
+            module._create_empty_database("x")
+        self.assertEqual(hidden, [])
+
+
+class CreationProblems(unittest.TestCase):
+    def test_matching(self):
+        self.assertEqual(helper.creation_problems(request(), state()), [])
+
+    def test_each_mismatch(self):
+        cases = [
+            (request(), state(base=("to install", False, "18.0.1.3")), "base is to install, expected installed"),
+            (request(demo=True), state(), "demo data is off, expected on"),
+            (request(login="jdoe"), state(), "admin login is 'admin', expected 'jdoe'"),
+            (request(language="fr_FR"), state(admin_lang="fr_FR"), "language fr_FR is not active"),
+            (request(language="fr_FR"), state(active_langs=["fr_FR"]), "admin language is en_US, expected fr_FR"),
+            (request(country="ZZ"), state(), "company country is none, expected ZZ"),
+        ]
+        for req, st, want in cases:
+            with self.subTest(want=want):
+                self.assertEqual(helper.creation_problems(req, st), [want])
+
+    def test_country_ignores_case(self):
+        self.assertEqual(helper.creation_problems(request(country="BE"), state(country="be")), [])
+
+
+class ModuleProblems(unittest.TestCase):
+    def test_unknown_and_base(self):
+        self.assertEqual(helper.module_problems(["base", "sale", "nope"], {"sale": "installed"}),
+                         ["module nope is unknown, expected installed"])
+
+    def test_not_installed(self):
+        self.assertEqual(helper.module_problems(["sale"], {"sale": "to install"}),
+                         ["module sale is to install, expected installed"])
+
+
+class SeriesOf(unittest.TestCase):
+    def test_series(self):
+        self.assertEqual(helper.series_of("18.0.1.3"), "18.0")
+        self.assertEqual(helper.series_of(""), "")
+
+
+class CreateMain(unittest.TestCase):
+    def run_main(self, stdin):
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch("sys.stdout", out):
+            code = helper.main(["create", "--config", "/c.conf", "--staging-role", "odooboat_staging"])
+        return code, json.loads(out.getvalue())
+
+    def test_exception_is_a_problem(self):
+        with mock.patch.object(helper, "create_database", side_effect=RuntimeError("boom")):
+            code, report = self.run_main(json.dumps(request()))
+        self.assertEqual(code, 1)
+        self.assertEqual(report, {"protocol": 1, "ok": False, "series": "", "problems": ["creation raised: RuntimeError: boom"]})
+
+    def test_report_passes_through(self):
+        ok = {"protocol": 1, "ok": True, "series": "18.0", "problems": []}
+        with mock.patch.object(helper, "create_database", return_value=ok) as create:
+            code, report = self.run_main(json.dumps(request()))
+        self.assertEqual((code, report), (0, ok))
+        create.assert_called_once_with(request(), "/c.conf", "odooboat_staging")
