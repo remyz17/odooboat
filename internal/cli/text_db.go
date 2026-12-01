@@ -94,3 +94,32 @@ func (d dbCloneText) RenderText(p *ui.Printer) error {
 	p.Rows(rows...)
 	return p.Err()
 }
+
+type dbRestoreText app.RestoreDatabaseResult
+
+func (d dbRestoreText) RenderText(p *ui.Printer) error {
+	p.Headline(d.Name, "restored", ui.ToneDone)
+	word := func(b bool, yes, no string) string {
+		if b {
+			return yes
+		}
+		return no
+	}
+	rows := [][]string{
+		{"from", d.fromText()},
+		{"series", d.Series},
+		{"filestore", word(d.Filestore, "yes", "empty")},
+		{"neutralized", word(d.Neutralized, "yes", "no")},
+		{"identity", d.Identity},
+		{"replaced", word(d.Replaced, "yes", "no")},
+	}
+	if d.URL != "" {
+		rows = append(rows, []string{"open", d.URL})
+	}
+	p.Rows(rows...)
+	return p.Err()
+}
+
+func (d dbRestoreText) fromText() string {
+	return d.Source + " (" + strings.Join(d.Formats, ", ") + ")"
+}

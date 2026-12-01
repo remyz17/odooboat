@@ -3,6 +3,7 @@ package cli
 import (
 	"github.com/remyz17/odooboat/internal/app"
 	"github.com/spf13/cobra"
+	"path/filepath"
 )
 
 // newDBCommand groups the dataset commands (ADR 0012 §13): Odoo developers
@@ -15,7 +16,7 @@ func newDBCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	cmd.AddCommand(newDBListCommand(deps, global), newDBCreateCommand(deps, global),
-		newDBCloneCommand(deps, global), newDBDropCommand(deps, global))
+		newDBCloneCommand(deps, global), newDBRestoreCommand(deps, global), newDBDropCommand(deps, global))
 	return cmd
 }
 
@@ -141,4 +142,51 @@ func newDBCloneCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&neutralize, "neutralize", false, "run Odoo's neutralization on the copy")
 	addOverrideFlags(cmd)
 	return cmd
+}
+
+func newDBRestoreCommand(deps Dependencies, global *globalFlags) *cobra.Command {
+	var (
+		filestore                                string
+		replace, noNeutralize, keepIdentity, yes bool
+	)
+	cmd := &cobra.Command{
+		Use:   "restore NAME FILE",
+		Short: "Restore a backup into a database of the running environment",
+		Long: "Restore an Odoo zip, or a pg_dump custom archive (-Fc) with an optional\n" +
+			"--filestore given as a directory, a zip, a tar or a tar.gz. Formats are detected\n" +
+			"from the content, never from the file extension. The backup is restored beside,\n" +
+			"hidden from Odoo, then neutralized and given a new identity, unless\n" +
+			"--no-neutralize or --keep-identity. An existing NAME is replaced only with\n" +
+			"--replace, which asks for confirmation on a terminal and needs --yes otherwise.\n" +
+			"A restore that fails leaves NAME untouched.",
+		Args: exactArgs(2, "the database name and the file to restore"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			result, err := deps.datasets().RestoreDatabase(cmd.Context(), app.RestoreDatabaseRequest{
+				Selector: global.selector(cmd, deps), Name: args[0], File: hostPath(deps, args[1]),
+				Filestore: hostPath(deps, filestore), Replace: replace, NoNeutralize: noNeutralize, KeepIdentity: keepIdentity,
+				Confirm: confirmer(deps, global, yes), Wait: lockWait, Reporter: global.reporter(),
+			})
+			if err != nil {
+				return err
+			}
+			return global.print(deps, result, dbRestoreText(result), nil)
+		},
+	}
+	flags := cmd.Flags()
+	flags.StringVar(&filestore, "filestore", "", "the filestore of a pg_dump archive: a directory, zip, tar or tar.gz")
+	flags.BoolVar(&replace, "replace", false, "replace an existing database of that name")
+	flags.BoolVar(&noNeutralize, "no-neutralize", false, "do not run Odoo's neutralization")
+	flags.BoolVar(&keepIdentity, "keep-identity", false, "keep the backup's database.secret, uuid, create_date and web.base.url")
+	flags.BoolVar(&yes, "yes", false, "replace without asking for confirmation")
+	addOverrideFlags(cmd)
+	return cmd
+}
+
+// hostPath resolves a path given on the command line against the working
+// directory; "" stays "".
+func hostPath(deps Dependencies, p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(deps.WorkingDir, p)
 }
