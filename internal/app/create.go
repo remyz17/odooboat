@@ -231,7 +231,7 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 	}
 
 	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: name})
-	report, err := b.runCreateHelper(ctx, odoo, name, opts, odooArgs)
+	report, log, err := b.runCreateHelper(ctx, odoo, name, opts, odooArgs)
 	if ctx.Err() != nil {
 		run.finish(ctx, ctx.Err())
 		return "", WithHint(fmt.Errorf("creation of database %q was interrupted; it is left in preparation: %w", name, ctx.Err()),
@@ -239,7 +239,11 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 	}
 	if err != nil {
 		run.finish(ctx, err)
-		return "", b.cleanUpCreation(ctx, pg, odoo, name, err, t)
+		err = b.cleanUpCreation(ctx, pg, odoo, name, err, t)
+		if log != "" {
+			err = fmt.Errorf("%w\nlast lines of Odoo's log:\n%s", err, log)
+		}
+		return "", err
 	}
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, publishScript,
 		map[string]string{"name": name, "owner": envspec.PostgresUser}); err != nil {
@@ -259,12 +263,13 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 }
 
 // runCreateHelper runs the helper create command and returns its report;
-// an error carries why the creation failed.
+// an error carries why the creation failed, and log the last lines of
+// Odoo's log when the helper reported problems.
 func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.ContainerInfo, name string,
-	opts DatasetCreateOptions, odooArgs []string) (helperReport, error) {
+	opts DatasetCreateOptions, odooArgs []string) (report helperReport, log string, err error) {
 	store, ok := b.engine.(runtime.SessionStore)
 	if !ok {
-		return helperReport{}, fmt.Errorf("%w: runtime connection %q cannot run commands in containers",
+		return helperReport{}, "", fmt.Errorf("%w: runtime connection %q cannot run commands in containers",
 			ErrRuntimeUnsupported, b.binding.Connection.Alias)
 	}
 	request := helperCreateRequest{Name: name, Modules: opts.Modules, Demo: opts.Demo, Language: opts.Language,
@@ -274,7 +279,7 @@ func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.Cont
 	}
 	body, err := json.Marshal(request)
 	if err != nil {
-		return helperReport{}, err
+		return helperReport{}, "", err
 	}
 	var stdout bytes.Buffer
 	stderr := &lastLines{max: 50}
@@ -283,11 +288,10 @@ func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.Cont
 	result, err := runSession(ctx, store, odoo.ID, runtime.ExecRequest{Cmd: cmd},
 		Session{Stdin: bytes.NewReader(body), Stdout: &stdout, Stderr: stderr})
 	if err != nil {
-		return helperReport{}, err
+		return helperReport{}, "", err
 	}
-	var report helperReport
 	if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &report) != nil || report.Protocol != helperProtocol {
-		return helperReport{}, fmt.Errorf("%w: creation of database %q failed: helper exited %d without a report: %s",
+		return helperReport{}, "", fmt.Errorf("%w: creation of database %q failed: helper exited %d without a report: %s",
 			ErrDatabase, name, result.ExitCode, stderr.String())
 	}
 	if !report.OK || result.ExitCode != 0 {
@@ -295,9 +299,9 @@ func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.Cont
 		if len(problems) == 0 {
 			problems = []string{fmt.Sprintf("helper exited %d", result.ExitCode)}
 		}
-		return report, fmt.Errorf("%w: creation of database %q failed: %s", ErrDatabase, name, strings.Join(problems, "; "))
+		return report, stderr.String(), fmt.Errorf("%w: creation of database %q failed: %s", ErrDatabase, name, strings.Join(problems, "; "))
 	}
-	return report, nil
+	return report, "", nil
 }
 
 // cleanUpCreation removes what a failed creation made: it holds no user

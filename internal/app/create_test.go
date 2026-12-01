@@ -126,6 +126,10 @@ func TestCreateDatabase(t *testing.T) {
 			!strings.Contains(err.Error(), "the partial database was removed") {
 			t.Fatalf("err = %v", err)
 		}
+		// Odoo's log, on the helper's stderr, explains the problems.
+		if !strings.Contains(err.Error(), "odoo: CREATE DATABASE failed") {
+			t.Errorf("err = %v, want Odoo's log", err)
+		}
 		if fake.dbs["demo"] != nil || fake.filestores["demo"] || fake.records["demo"] {
 			t.Errorf("left: db %v filestore %v record %v", fake.dbs["demo"], fake.filestores["demo"], fake.records["demo"])
 		}

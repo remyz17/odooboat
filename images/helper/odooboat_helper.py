@@ -26,6 +26,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import urllib.error
@@ -148,15 +149,52 @@ def creation_call(db_module):
 
 
 def hide_on_create(module, hide):
-    """Run hide(name) right after Odoo's own CREATE DATABASE (ADR 0012 A3)."""
+    """Run hide(name) right after Odoo's own CREATE DATABASE (ADR 0012 A3).
+
+    Return a state whose "hidden" says whether the wrapper ran: it only
+    works while Odoo looks the function up as a module global, so every
+    creation checks it.
+    """
     original = module._create_empty_database
+    state = {"hidden": False}
 
     def create_empty_database(name, *args, **kwargs):
         result = original(name, *args, **kwargs)
         hide(name)
+        state["hidden"] = True
         return result
 
     module._create_empty_database = create_empty_database
+    return state
+
+
+def hidden_problems(state):
+    return [] if state["hidden"] else ["database was not hidden during creation"]
+
+
+def run_install(cmd, popen=subprocess.Popen, set_handler=signal.signal):
+    """Run the module installation and own its lifetime.
+
+    The child keeps the helper's stderr, so Odoo's log reaches odooboat. A
+    SIGTERM or SIGINT to the helper stops the child before the helper
+    exits: Odoo's prefork server (workers > 0) only queues SIGTERM, and a
+    child left running would keep writing a database odooboat reported
+    as interrupted.
+    """
+    child = popen(cmd, stdout=subprocess.DEVNULL)
+
+    def stop(signum, frame):
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        raise SystemExit(128 + signal.SIGTERM)
+
+    set_handler(signal.SIGTERM, stop)
+    set_handler(signal.SIGINT, stop)
+    return child.wait()
 
 
 def creation_problems(req, state):
@@ -202,10 +240,6 @@ def install_command(python, config_path, name, modules, odoo_args):
     return cmd + ["--stop-after-init", "--no-http"] + list(odoo_args)
 
 
-def _tail(text, lines=50):
-    return "\n".join(text.splitlines()[-lines:])
-
-
 def create_database(req, config_path, staging_role):
     """Create, verify and complete database req["name"]; never drops it."""
     sys.path.insert(0, COMMUNITY)
@@ -234,7 +268,7 @@ def create_database(req, config_path, staging_role):
             cr._cnx.autocommit = True
             cr.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(name), sql.Identifier(staging_role)))
 
-    hide_on_create(module, hide)
+    hidden = hide_on_create(module, hide)
     name = req["name"]
     call(name, req)
 
@@ -258,6 +292,7 @@ def create_database(req, config_path, staging_role):
     current, _ = read_state()
     report = {"protocol": PROTOCOL, "ok": False, "series": series_of(current["base"][2]), "problems": []}
     problems = report["problems"]
+    problems.extend(hidden_problems(hidden))
     problems.extend(creation_problems(req, current))
     cmd = install_command(sys.executable, config_path, name, req["modules"], req["odoo_args"])
     if not problems and cmd:
@@ -265,10 +300,9 @@ def create_database(req, config_path, staging_role):
         # this one is not reused.
         odoo.sql_db.close_db(name)
         odoo.modules.registry.Registry.delete(name)
-        install = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        if install.returncode != 0:
-            sys.stderr.write(_tail(install.stderr) + "\n")
-            problems.append("module installation exited %d" % install.returncode)
+        code = run_install(cmd)
+        if code != 0:
+            problems.append("module installation exited %d" % code)
         # The installation must not have changed what creation set, demo
         # data first.
         current, states = read_state()
