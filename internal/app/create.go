@@ -234,8 +234,7 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 	report, log, err := b.runCreateHelper(ctx, odoo, name, opts, odooArgs)
 	if ctx.Err() != nil {
 		run.finish(ctx, ctx.Err())
-		return "", WithHint(fmt.Errorf("creation of database %q was interrupted; it is left in preparation: %w", name, ctx.Err()),
-			"run odooboat db drop "+name+" to remove it")
+		return "", leftInPreparation("creation", name, ctx.Err())
 	}
 	if err != nil {
 		run.finish(ctx, err)
@@ -267,11 +266,6 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 // Odoo's log when the helper reported problems.
 func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.ContainerInfo, name string,
 	opts DatasetCreateOptions, odooArgs []string) (report helperReport, log string, err error) {
-	store, ok := b.engine.(runtime.SessionStore)
-	if !ok {
-		return helperReport{}, "", fmt.Errorf("%w: runtime connection %q cannot run commands in containers",
-			ErrRuntimeUnsupported, b.binding.Connection.Alias)
-	}
 	request := helperCreateRequest{Name: name, Modules: opts.Modules, Demo: opts.Demo, Language: opts.Language,
 		Login: opts.Login, Password: opts.Password, OdooArgs: append([]string{}, odooArgs...)}
 	if opts.Country != "" {
@@ -281,27 +275,53 @@ func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.Cont
 	if err != nil {
 		return helperReport{}, "", err
 	}
-	var stdout bytes.Buffer
-	stderr := &lastLines{max: 50}
-	cmd := []string{envspec.Entrypoint, "python", "-I", envspec.HelperPath, "create",
-		"--config", path.Join(envspec.RunDir, envspec.ConfFile), "--staging-role", envspec.StagingRole}
-	result, err := runSession(ctx, store, odoo.ID, runtime.ExecRequest{Cmd: cmd},
-		Session{Stdin: bytes.NewReader(body), Stdout: &stdout, Stderr: stderr})
+	stdout, log, exit, err := b.runHelperSession(ctx, odoo, []string{"create",
+		"--config", path.Join(envspec.RunDir, envspec.ConfFile), "--staging-role", envspec.StagingRole}, body)
 	if err != nil {
 		return helperReport{}, "", err
 	}
-	if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &report) != nil || report.Protocol != helperProtocol {
+	if json.Unmarshal(bytes.TrimSpace(stdout), &report) != nil || report.Protocol != helperProtocol {
 		return helperReport{}, "", fmt.Errorf("%w: creation of database %q failed: helper exited %d without a report: %s",
-			ErrDatabase, name, result.ExitCode, stderr.String())
+			ErrDatabase, name, exit, log)
 	}
-	if !report.OK || result.ExitCode != 0 {
+	if !report.OK || exit != 0 {
 		problems := report.Problems
 		if len(problems) == 0 {
-			problems = []string{fmt.Sprintf("helper exited %d", result.ExitCode)}
+			problems = []string{fmt.Sprintf("helper exited %d", exit)}
 		}
-		return report, stderr.String(), fmt.Errorf("%w: creation of database %q failed: %s", ErrDatabase, name, strings.Join(problems, "; "))
+		return report, log, fmt.Errorf("%w: creation of database %q failed: %s", ErrDatabase, name, strings.Join(problems, "; "))
 	}
 	return report, "", nil
+}
+
+// runHelperSession runs a helper command in the odoo container as a
+// session, so a cancelled ctx signals it (ADR 0010 §7). It returns its
+// stdout, the last lines of its stderr, and its exit code.
+func (b boundEnvironment) runHelperSession(ctx context.Context, odoo runtime.ContainerInfo, args []string, stdin []byte) ([]byte, string, int, error) {
+	store, ok := b.engine.(runtime.SessionStore)
+	if !ok {
+		return nil, "", 0, fmt.Errorf("%w: runtime connection %q cannot run commands in containers",
+			ErrRuntimeUnsupported, b.binding.Connection.Alias)
+	}
+	var stdout bytes.Buffer
+	stderr := &lastLines{max: 50}
+	cmd := append([]string{envspec.Entrypoint, "python", "-I", envspec.HelperPath}, args...)
+	s := Session{Stdout: &stdout, Stderr: stderr}
+	if stdin != nil {
+		s.Stdin = bytes.NewReader(stdin)
+	}
+	result, err := runSession(ctx, store, odoo.ID, runtime.ExecRequest{Cmd: cmd}, s)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	return stdout.Bytes(), stderr.String(), result.ExitCode, nil
+}
+
+// leftInPreparation is the error of an operation interrupted after it
+// created name, hidden: nothing is cleaned up.
+func leftInPreparation(what, name string, cause error) error {
+	return WithHint(fmt.Errorf("%s of database %q was interrupted; it is left in preparation: %w", what, name, cause),
+		"run odooboat db drop "+name+" to remove it")
 }
 
 // cleanUpCreation removes what a failed creation made: it holds no user

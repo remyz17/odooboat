@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -70,11 +71,28 @@ type pgFake struct {
 	createCrash    bool
 	// helperStarted, when set, is closed when the helper create starts.
 	helperStarted chan struct{}
+
+	// sessions counts the backends of each database; every count query
+	// ends one, unless stuckSessions.
+	sessions      map[string]int
+	stuckSessions bool
+	sessionPolls  int
+	// adaptRequests are the helper adapt invocations; adaptProblems and
+	// adaptCrash shape its answer; adaptStarted is closed when it starts.
+	adaptRequests []adaptCall
+	adaptProblems []string
+	adaptCrash    bool
+	adaptStarted  chan struct{}
+}
+
+type adaptCall struct {
+	db                string
+	neutralize, reset bool
 }
 
 func newPGFake(dbs map[string]*fakeDatabase) *pgFake {
 	return &pgFake{dbs: dbs, filestores: map[string]bool{}, records: map[string]bool{},
-		roles: map[string]bool{}, recordContent: map[string]string{}}
+		roles: map[string]bool{}, recordContent: map[string]string{}, sessions: map[string]int{}}
 }
 
 // databases installs a pgFake over dbs on the fixture's engine.
@@ -118,6 +136,15 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 			return "", 0
 		}
 		return "", 1
+	case "cp":
+		if p.failOn != "" && strings.Contains(strings.Join(req.Cmd, " ")+" ", p.failOn) {
+			return "cp: injected failure\n", 1
+		}
+		src, dst := req.Cmd[len(req.Cmd)-2], req.Cmd[len(req.Cmd)-1]
+		if p.filestores[path.Base(src)] {
+			p.filestores[path.Base(dst)] = true
+		}
+		return "", 0
 	case "rm":
 		if p.failOn != "" && strings.Contains(strings.Join(req.Cmd, " "), p.failOn) {
 			return "rm: injected failure\n", 1
@@ -167,6 +194,27 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	}
 	if strings.Contains(script, "DROP DATABASE") {
 		delete(p.dbs, name)
+	}
+	if strings.Contains(script, "ALLOW_CONNECTIONS true") {
+		if d, ok := p.dbs[name]; ok {
+			d.allowConnections = true
+		}
+	}
+	if strings.Contains(script, "TEMPLATE") {
+		source, target := call.vars["source"], call.vars["target"]
+		src, ok := p.dbs[source]
+		if !ok || src.allowConnections || p.sessions[source] > 0 {
+			return "ERROR: source database \"" + source + "\" is being accessed by other users\n", 1
+		}
+		p.dbs[target] = &fakeDatabase{owner: call.vars["role"], allowConnections: true, latestVersion: src.latestVersion}
+	}
+	if strings.Contains(script, "count(*) FROM pg_stat_activity") {
+		p.sessionPolls++
+		n := p.sessions[name]
+		if n > 0 && !p.stuckSessions {
+			p.sessions[name] = n - 1
+		}
+		return fmt.Sprintf("%d\n", n), 0
 	}
 	if strings.Contains(script, "CREATE ROLE") {
 		p.roles[call.vars["role"]] = true
@@ -724,6 +772,9 @@ func (p *pgFake) session(req runtime.ExecRequest) (stdout, stderr string, code i
 	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "create") {
 		return p.helperCreate(req)
 	}
+	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "adapt") {
+		return p.helperAdapt(req)
+	}
 	out, code := p.exec(req)
 	if code != 0 {
 		return "", out, code
@@ -799,4 +850,26 @@ func TestListDatabasesProvenance(t *testing.T) {
 		!slices.Equal(result.Warnings, []string{"dataset records could not be read; provenance is unknown"}) {
 		t.Fatalf("with odoo stopped: %+v, warnings %q", result.Databases, result.Warnings)
 	}
+}
+
+// helperAdapt plays the helper adapt command.
+func (p *pgFake) helperAdapt(req runtime.ExecRequest) (stdout, stderr string, code int) {
+	call := adaptCall{neutralize: slices.Contains(req.Cmd, "--neutralize"), reset: slices.Contains(req.Cmd, "--reset-identity")}
+	if i := slices.Index(req.Cmd, "--db"); i >= 0 && i+1 < len(req.Cmd) {
+		call.db = req.Cmd[i+1]
+	}
+	p.adaptRequests = append(p.adaptRequests, call)
+	if p.adaptStarted != nil {
+		close(p.adaptStarted)
+	}
+	if p.adaptCrash {
+		return "", "Traceback (most recent call last):\nImportError: boom\n", 2
+	}
+	report := map[string]any{"protocol": 1, "ok": len(p.adaptProblems) == 0, "neutralized": call.neutralize,
+		"problems": append([]string{}, p.adaptProblems...)}
+	out, _ := json.Marshal(report)
+	if len(p.adaptProblems) > 0 {
+		return string(out) + "\n", "odoo: adapt failed\n", 1
+	}
+	return string(out) + "\n", "", 0
 }
