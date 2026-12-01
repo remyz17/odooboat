@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/remyz17/odooboat/internal/config"
 	"github.com/remyz17/odooboat/internal/envspec"
@@ -183,6 +184,15 @@ type DatasetInfo struct {
 	Series  string       `yaml:"series,omitempty" json:"series,omitempty"`
 	State   DatasetState `yaml:"state" json:"state"`
 	Default bool         `yaml:"default" json:"default"`
+	// Origin is nil when the provenance is unknown: no record, or one
+	// odooboat cannot read (ADR 0012 §3).
+	Origin *DatasetOrigin `yaml:"origin,omitempty" json:"origin,omitempty"`
+}
+
+// DatasetOrigin is how a dataset was made, from its record.
+type DatasetOrigin struct {
+	Kind string    `yaml:"kind" json:"kind"`
+	Time time.Time `yaml:"time" json:"time"`
 }
 
 type DatabaseListResult struct {
@@ -190,6 +200,7 @@ type DatabaseListResult struct {
 	// URL is the environment's Odoo URL, where its database manager is.
 	URL         string                     `yaml:"url,omitempty" json:"url,omitempty"`
 	Databases   []DatasetInfo              `yaml:"databases" json:"databases"`
+	Warnings    []string                   `yaml:"warnings,omitempty" json:"warnings,omitempty"`
 	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
 }
 
@@ -207,8 +218,15 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 	if err != nil {
 		return result, err
 	}
-	if odoo, err := b.container(ctx, runtime.RoleOdoo); err == nil && odoo.State == runtime.ContainerRunning {
+	var records map[string]datasetRecord
+	odoo, err := b.container(ctx, runtime.RoleOdoo)
+	if err == nil && odoo.State == runtime.ContainerRunning {
 		result.URL = odooURL(odoo)
+		records, err = b.readRecords(ctx, odoo)
+	}
+	if err != nil || odoo.State != runtime.ContainerRunning {
+		// Provenance is a detail; the list stands without it.
+		result.Warnings = append(result.Warnings, "dataset records could not be read; provenance is unknown")
 	}
 	dbs, err := b.listDatabases(ctx, pg)
 	if err != nil {
@@ -217,6 +235,9 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 	chosen, _ := defaultDatabase(b.cfg.Database.Name, dbs)
 	for _, d := range dbs {
 		info := DatasetInfo{Name: d.Name, State: datasetState(d), Default: d.Name == chosen}
+		if r, ok := records[d.Name]; ok && r.Origin.Kind != "" {
+			info.Origin = &DatasetOrigin{Kind: r.Origin.Kind, Time: r.Origin.Time}
+		}
 		if d.AllowConnections {
 			if info.Series, err = b.databaseSeries(ctx, pg, d.Name); err != nil {
 				return result, err
@@ -259,6 +280,36 @@ const dropScript = `ALTER DATABASE :"name" ALLOW_CONNECTIONS false;
 SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = :'name' AND pid <> pg_backend_pid();
 DROP DATABASE :"name";
 `
+
+// readRecords reads every dataset record through the helper; an unreadable
+// record is absent from the map.
+func (b boundEnvironment) readRecords(ctx context.Context, odoo runtime.ContainerInfo) (map[string]datasetRecord, error) {
+	var out, errOut bytes.Buffer
+	result, err := b.containers.ExecContainer(ctx, odoo.ID, runtime.ExecRequest{
+		Cmd:    []string{envspec.Entrypoint, "python", "-I", envspec.HelperPath, "records", "--dir", path.Dir(recordPath("x"))},
+		Stdout: &out, Stderr: &errOut})
+	if err != nil {
+		return nil, err
+	}
+	if result.ExitCode != 0 {
+		return nil, fmt.Errorf("%w: reading dataset records exited %d: %s", ErrDatabase, result.ExitCode, strings.TrimSpace(errOut.String()))
+	}
+	var report struct {
+		Protocol int                        `json:"protocol"`
+		Records  map[string]json.RawMessage `json:"records"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || report.Protocol != helperProtocol {
+		return nil, fmt.Errorf("%w: unreadable dataset records report", ErrDatabase)
+	}
+	records := map[string]datasetRecord{}
+	for name, raw := range report.Records {
+		var r datasetRecord
+		if json.Unmarshal(raw, &r) == nil {
+			records[name] = r
+		}
+	}
+	return records, nil
+}
 
 func filestorePath(name string) string { return path.Join(envspec.DataDir, "filestore", name) }
 

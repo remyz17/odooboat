@@ -48,7 +48,7 @@ func runDatasets(t *testing.T, datasets DatasetService, terminal Terminal, stdin
 
 func TestDBListCommand(t *testing.T) {
 	listed := app.DatabaseListResult{Environment: "default", URL: "http://127.0.0.1:5555", Databases: []app.DatasetInfo{
-		{Name: "demo", Series: "18.0", State: app.DatasetReady, Default: true},
+		{Name: "demo", Series: "18.0", State: app.DatasetReady, Default: true, Origin: &app.DatasetOrigin{Kind: "created"}},
 		{Name: "import", State: app.DatasetPreparing},
 	}}
 
@@ -58,8 +58,8 @@ func TestDBListCommand(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimRight(r.stdout, "\n"), "\n")
 	fields := func(i int) []string { return strings.Fields(lines[i]) }
-	if len(lines) != 4 || strings.Join(fields(1), " ") != "NAME SERIES STATE DEFAULT" ||
-		strings.Join(fields(2), " ") != "demo 18.0 ready *" || strings.Join(fields(3), " ") != "import — in preparation" {
+	if len(lines) != 4 || strings.Join(fields(1), " ") != "NAME SERIES STATE FROM DEFAULT" ||
+		strings.Join(fields(2), " ") != "demo 18.0 ready created *" || strings.Join(fields(3), " ") != "import — in preparation —" {
 		t.Fatalf("db list text:\n%s", r.stdout)
 	}
 
@@ -246,5 +246,14 @@ func TestDBCreateCommand(t *testing.T) {
 		if r := runDatasets(t, &fakeDatasets{createErr: err}, nil, "", "db", "create", "demo"); r.code != code {
 			t.Errorf("%v: exit %d, want %d", err, r.code, code)
 		}
+	}
+}
+
+func TestDBListWarnings(t *testing.T) {
+	listed := app.DatabaseListResult{Environment: "default", Databases: []app.DatasetInfo{{Name: "demo", Series: "18.0", State: app.DatasetReady}},
+		Warnings: []string{"dataset records could not be read; provenance is unknown"}}
+	r := runDatasets(t, &fakeDatasets{list: listed}, nil, "", "db", "list")
+	if r.code != 0 || !strings.Contains(r.stdout+r.stderr, "dataset records could not be read; provenance is unknown") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
 	}
 }

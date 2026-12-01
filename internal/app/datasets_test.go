@@ -89,6 +89,18 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 	if len(req.Cmd) == 0 {
 		return "", 0
 	}
+	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "records") {
+		records := map[string]json.RawMessage{}
+		for name := range p.records {
+			raw := json.RawMessage(p.recordContent[name])
+			if !json.Valid(raw) {
+				raw = json.RawMessage("null")
+			}
+			records[name] = raw
+		}
+		out, _ := json.Marshal(map[string]any{"protocol": 1, "records": records})
+		return string(out) + "\n", 0
+	}
 	if req.Cmd[0] == "sh" && len(req.Cmd) > 2 && req.Cmd[2] == recordWriteScript {
 		content, _ := io.ReadAll(req.Stdin)
 		name := req.Cmd[len(req.Cmd)-1]
@@ -749,3 +761,42 @@ func (p *pgFake) helperCreate(req runtime.ExecRequest) (stdout, stderr string, c
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestListDatabasesProvenance(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	first := f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3"), "manual": odooDatabase("18.0.1.3")})
+	fake.records["demo"], fake.recordContent["demo"] = true, `{"schema":1,"origin":{"kind":"created","time":"2026-12-01T10:00:00Z"},"series":"18.0"}`
+	fake.records["gone"], fake.recordContent["gone"] = true, `{"schema":1,"origin":{"kind":"cloned","time":"2026-12-01T10:00:00Z"}}`
+
+	result, err := f.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origins := map[string]*DatasetOrigin{}
+	for _, d := range result.Databases {
+		origins[d.Name] = d.Origin
+	}
+	if o := origins["demo"]; o == nil || o.Kind != "created" || o.Time.IsZero() {
+		t.Errorf("demo origin = %+v", o)
+	}
+	if o := origins["manual"]; o != nil {
+		t.Errorf("manual origin = %+v, want unknown", o)
+	}
+	if _, listed := origins["gone"]; listed || len(result.Databases) != 2 {
+		t.Errorf("databases = %+v", result.Databases)
+	}
+	if len(result.Warnings) != 0 {
+		t.Errorf("warnings = %q", result.Warnings)
+	}
+
+	f.engine.containers[f.name(first, runtime.RoleOdoo)].State = runtime.ContainerExited
+	result, err = f.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Databases) != 2 || result.Databases[0].Origin != nil ||
+		!slices.Equal(result.Warnings, []string{"dataset records could not be read; provenance is unknown"}) {
+		t.Fatalf("with odoo stopped: %+v, warnings %q", result.Databases, result.Warnings)
+	}
+}

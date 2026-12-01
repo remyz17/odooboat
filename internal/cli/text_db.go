@@ -22,7 +22,7 @@ func (d dbListText) RenderText(p *ui.Printer) error {
 		p.Rows([]string{"no databases yet; create one with " + where})
 		return p.Err()
 	}
-	rows := [][]string{{"NAME", "SERIES", "STATE", "DEFAULT"}}
+	rows := [][]string{{"NAME", "SERIES", "STATE", "FROM", "DEFAULT"}}
 	for _, db := range d.Databases {
 		series := db.Series
 		if series == "" {
@@ -36,9 +36,14 @@ func (d dbListText) RenderText(p *ui.Printer) error {
 		if db.Default {
 			mark = "*"
 		}
-		rows = append(rows, []string{db.Name, series, state, mark})
+		from := "—"
+		if db.Origin != nil {
+			from = db.Origin.Kind
+		}
+		rows = append(rows, []string{db.Name, series, state, from, mark})
 	}
 	p.Rows(rows...)
+	p.Warnings(d.Warnings)
 	return p.Err()
 }
 

@@ -263,6 +263,28 @@ def create_database(req, config_path, staging_role):
     return report
 
 
+def read_records(directory):
+    """Read the dataset records of directory (ADR 0012 §3): name -> object,
+    or None when the file is not a JSON object. Temporary files of a write
+    in progress start with a dot and are skipped."""
+    try:
+        entries = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return {}
+    records = {}
+    for entry in entries:
+        path = os.path.join(directory, entry)
+        if entry.startswith(".") or not entry.endswith(".json") or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            record = None
+        records[entry[:-len(".json")]] = record if isinstance(record, dict) else None
+    return records
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="odooboat_helper")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -275,9 +297,14 @@ def main(argv=None):
     create_parser = commands.add_parser("create", help="create a dataset; the request is JSON on stdin")
     create_parser.add_argument("--config", required=True)
     create_parser.add_argument("--staging-role", required=True)
+    records_parser = commands.add_parser("records", help="read the dataset records of a directory")
+    records_parser.add_argument("--dir", required=True)
     args = parser.parse_args(argv)
 
-    if args.command == "create":
+    if args.command == "records":
+        report = {"protocol": PROTOCOL, "records": read_records(args.dir)}
+        failed = False
+    elif args.command == "create":
         try:
             report = create_database(json.load(sys.stdin), args.config, args.staging_role)
         except Exception as error:  # every failure is reported, never raised
