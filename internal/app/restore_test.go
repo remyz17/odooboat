@@ -1,0 +1,309 @@
+package app
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/remyz17/odooboat/internal/envspec"
+)
+
+const testDump = "-- dump\n\\restrict K\nSET a;\n\\unrestrict K\n"
+
+// odooZipFile writes an Odoo zip: dump.sql, filestore entries, manifest.
+func odooZipFile(t *testing.T, major string, filestore map[string]string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "backup.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := zip.NewWriter(f)
+	add := func(name, content string) {
+		e, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(e, content)
+	}
+	add("dump.sql", testDump)
+	for name, content := range filestore {
+		add("filestore/"+name, content)
+	}
+	add("manifest.json", `{"major_version": "`+major+`"}`)
+	w.Close()
+	f.Close()
+	return path
+}
+
+func customDump(t *testing.T, minor byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "demo.dump")
+	if err := os.WriteFile(path, append([]byte{'P', 'G', 'D', 'M', 'P', 1, minor, 0}, []byte("payload")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func tarGzFilestore(t *testing.T) string {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	w := tar.NewWriter(gz)
+	w.WriteHeader(&tar.Header{Name: "fs/aa/x", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1})
+	w.Write([]byte("1"))
+	w.Close()
+	gz.Close()
+	path := filepath.Join(t.TempDir(), "fs.tar.gz")
+	os.WriteFile(path, buf.Bytes(), 0o644)
+	return path
+}
+
+func (f *lifecycleFixture) restore(ctx context.Context, req RestoreDatabaseRequest) (RestoreDatabaseResult, error) {
+	req.Selector, req.Wait = f.selector, WaitOptions{Policy: WaitFailFast}
+	return f.service.RestoreDatabase(ctx, req)
+}
+
+func tmpDatabases(p *pgFake) []string {
+	var out []string
+	for name := range p.dbs {
+		if strings.HasPrefix(name, "ob-restore-") {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func yes(context.Context, string) (bool, error) { return true, nil }
+func no(context.Context, string) (bool, error)  { return false, nil }
+
+func TestRestoreDatabase(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+
+	t.Run("odoo zip into a new name", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		zipPath := odooZipFile(t, "18.0", map[string]string{"aa/x": "1"})
+		result, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: zipPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tmp, load string
+		for db, body := range fake.loads {
+			tmp, load = db, body
+		}
+		first, rest, _ := strings.Cut(load, "\n")
+		if !regexp.MustCompile(`^\\restrict [0-9a-f]{32}$`).MatchString(first) || strings.Contains(rest, `\restrict K`) ||
+			strings.Contains(rest, `\unrestrict K`) || !strings.Contains(rest, "SET a;") {
+			t.Errorf("load = %q", load)
+		}
+		if names := fake.extracted[tmp]; !slices.Contains(names, "aa/x") {
+			t.Errorf("extracted = %v", fake.extracted)
+		}
+		if !slices.Equal(fake.adaptRequests, []adaptCall{{db: tmp, neutralize: true, reset: true}}) {
+			t.Errorf("adapt = %+v", fake.adaptRequests)
+		}
+		if d := fake.dbs["prod"]; d == nil || d.owner != envspec.PostgresUser || len(tmpDatabases(fake)) != 0 {
+			t.Errorf("prod = %+v, tmp left %v", d, tmpDatabases(fake))
+		}
+		if !fake.filestores["prod"] || fake.filestores[tmp] {
+			t.Errorf("filestores = %v", fake.filestores)
+		}
+		var record struct {
+			Origin      struct{ Kind, Source string }
+			Formats     []string
+			Neutralized *struct{}
+		}
+		if err := json.Unmarshal([]byte(fake.recordContent["prod"]), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record.Origin.Kind != "restored" || record.Origin.Source != "backup.zip" ||
+			!slices.Equal(record.Formats, []string{"odoo-zip"}) || record.Neutralized == nil {
+			t.Errorf("record = %s", fake.recordContent["prod"])
+		}
+		if result.Identity != "new" || !result.Neutralized || !result.Filestore || result.Replaced || result.Series != "18.0" {
+			t.Errorf("result = %+v", result)
+		}
+	})
+
+	t.Run("custom dump with a tar.gz filestore", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fs := tarGzFilestore(t)
+		result, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Filestore: fs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(fake.order(), "pg_restore") {
+			t.Errorf("calls = %q", fake.order())
+		}
+		var record struct{ Formats []string }
+		json.Unmarshal([]byte(fake.recordContent["prod"]), &record)
+		if !slices.Equal(record.Formats, []string{"pg-custom", "tar.gz"}) || !strings.Contains(fake.recordContent["prod"], `"demo.dump + fs.tar.gz"`) {
+			t.Errorf("record = %s", fake.recordContent["prod"])
+		}
+		if !result.Filestore || !slices.Equal(result.Formats, []string{"pg-custom", "tar.gz"}) {
+			t.Errorf("result = %+v", result)
+		}
+	})
+
+	t.Run("custom dump without a filestore", func(t *testing.T) {
+		f.databases(map[string]*fakeDatabase{})
+		result, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+		if err != nil || result.Filestore {
+			t.Fatalf("result %+v, err %v", result, err)
+		}
+	})
+
+	t.Run("no neutralize, keep identity", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		result, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15),
+			NoNeutralize: true, KeepIdentity: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(fake.adaptRequests) != 0 || result.Identity != "kept" || result.Neutralized {
+			t.Errorf("adapt %+v, result %+v", fake.adaptRequests, result)
+		}
+	})
+
+	t.Run("existing name without replace", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3")})
+		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+		if !errors.Is(err, ErrConflict) || Hint(err) != "add --replace to overwrite it" || len(tmpDatabases(fake)) != 0 {
+			t.Fatalf("err = %v (hint %q)", err, Hint(err))
+		}
+	})
+
+	t.Run("replace not confirmed", func(t *testing.T) {
+		for name, confirm := range map[string]func(context.Context, string) (bool, error){"nil": nil, "declined": no} {
+			fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3")})
+			_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Replace: true, Confirm: confirm})
+			if !errors.Is(err, ErrNotConfirmed) || fake.dbs["prod"] == nil || len(tmpDatabases(fake)) != 0 || len(fake.loads) != 0 {
+				t.Errorf("%s: err = %v", name, err)
+			}
+		}
+	})
+
+	t.Run("replace confirmed", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("17.0.1.3")})
+		var question string
+		confirm := func(_ context.Context, q string) (bool, error) { question = q; return true, nil }
+		result, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Replace: true, Confirm: confirm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if question != `Replace database "prod" with the content of demo.dump?` || !result.Replaced ||
+			*fake.dbs["prod"].latestVersion != "18.0.1.3" || len(tmpDatabases(fake)) != 0 {
+			t.Errorf("question %q, result %+v, prod %+v", question, result, fake.dbs["prod"])
+		}
+	})
+
+	t.Run("load failure drops the temporary database", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3")})
+		fake.loadFail = true
+		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Replace: true, Confirm: yes})
+		if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "injected") {
+			t.Fatalf("err = %v", err)
+		}
+		if len(tmpDatabases(fake)) != 0 || fake.dbs["prod"] == nil {
+			t.Errorf("tmp %v, prod %v", tmpDatabases(fake), fake.dbs["prod"])
+		}
+	})
+
+	t.Run("restored database is not Odoo, or of another series", func(t *testing.T) {
+		for _, v := range []string{"none", "17.0.1.3"} {
+			fake := f.databases(map[string]*fakeDatabase{})
+			fake.restoredVersion = v
+			_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+			if !errors.Is(err, ErrIncompatibleData) || len(tmpDatabases(fake)) != 0 || fake.dbs["prod"] != nil {
+				t.Errorf("%s: err = %v, tmp %v", v, err, tmpDatabases(fake))
+			}
+		}
+	})
+
+	t.Run("adapt problems drop the temporary database", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.adaptProblems = []string{"database.uuid did not change"}
+		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+		if !errors.Is(err, ErrDatabase) || len(tmpDatabases(fake)) != 0 || fake.dbs["prod"] != nil {
+			t.Fatalf("err = %v, tmp %v", err, tmpDatabases(fake))
+		}
+	})
+
+	t.Run("refused before any change", func(t *testing.T) {
+		plain := filepath.Join(t.TempDir(), "a.sql")
+		os.WriteFile(plain, []byte("SET a;\n"), 0o644)
+		badFs := filepath.Join(t.TempDir(), "bad.zip")
+		{
+			out, _ := os.Create(badFs)
+			w := zip.NewWriter(out)
+			e, _ := w.Create("../x")
+			io.WriteString(e, "x")
+			w.Close()
+			out.Close()
+		}
+		for name, tc := range map[string]struct {
+			req   RestoreDatabaseRequest
+			class error
+			want  string
+		}{
+			"filestore with an odoo zip": {RestoreDatabaseRequest{File: odooZipFile(t, "18.0", nil), Filestore: tarGzFilestore(t)}, ErrDatabase, "--filestore"},
+			"manifest of 17.0":           {RestoreDatabaseRequest{File: odooZipFile(t, "17.0", nil)}, ErrIncompatibleData, "17.0"},
+			"newer custom archive":       {RestoreDatabaseRequest{File: customDump(t, 16)}, ErrDatabase, "1.16"},
+			"plain SQL":                  {RestoreDatabaseRequest{File: plain}, ErrDatabase, "is not supported yet"},
+			"unsafe filestore":           {RestoreDatabaseRequest{File: customDump(t, 15), Filestore: badFs}, ErrDatabase, "../x"},
+			"odoo zip with unsafe entry": {RestoreDatabaseRequest{File: odooZipFile(t, "18.0", map[string]string{"../x": "x"})}, ErrDatabase, "../x"},
+		} {
+			fake := f.databases(map[string]*fakeDatabase{})
+			tc.req.Name = "prod"
+			_, err := f.restore(context.Background(), tc.req)
+			if !errors.Is(err, tc.class) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: err = %v", name, err)
+			}
+			if len(fake.calls) != 0 {
+				t.Errorf("%s: calls %q", name, fake.order())
+			}
+		}
+		if _, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 16)}); !strings.Contains(err.Error(), "1.15") {
+			t.Errorf("newer archive message %q", err)
+		}
+	})
+
+	t.Run("rename failure keeps the data", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.failOn = "RENAME"
+		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+		tmp := tmpDatabases(fake)
+		if err == nil || len(tmp) != 1 || !strings.Contains(Hint(err), tmp[0]) {
+			t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
+		}
+	})
+}
+
+func TestRestoreDatabaseInterrupted(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{})
+	ctx, cancel := context.WithCancel(context.Background())
+	fake.onScript = func(script string) {
+		if script == "pg_restore" {
+			cancel()
+		}
+	}
+	_, err := f.restore(ctx, RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+	tmp := tmpDatabases(fake)
+	if !errors.Is(err, context.Canceled) || len(tmp) != 1 || Hint(err) != "run odooboat db drop "+tmp[0]+" to remove it" {
+		t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
+	}
+}

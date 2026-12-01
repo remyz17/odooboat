@@ -64,18 +64,26 @@ func (l *lines) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// sampled is a writer that samples heap use every 64 MiB.
+// sampled is a writer that samples live heap every 64 MiB, after a
+// collection, so garbage of other tests and -race do not count.
 type sampled struct {
 	written, next int64
-	peak          uint64
+	base, peak    uint64
+}
+
+func liveHeap() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
 }
 
 func (s *sampled) Write(p []byte) (int, error) {
 	s.written += int64(len(p))
 	if s.written >= s.next {
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		s.peak = max(s.peak, m.HeapInuse)
+		if h := liveHeap(); h > s.base {
+			s.peak = max(s.peak, h-s.base)
+		}
 		s.next += 64 << 20
 	}
 	return len(p), nil
@@ -85,7 +93,7 @@ func TestFilterRestrictMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("streams 512 MiB")
 	}
-	w := &sampled{}
+	w := &sampled{base: liveHeap()}
 	if err := FilterRestrict(w, &lines{left: 512 << 20}); err != nil {
 		t.Fatal(err)
 	}

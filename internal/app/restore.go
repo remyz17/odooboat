@@ -1,0 +1,438 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/remyz17/odooboat/internal/config"
+	"github.com/remyz17/odooboat/internal/dataset/archive"
+	"github.com/remyz17/odooboat/internal/envspec"
+	"github.com/remyz17/odooboat/internal/runtime"
+)
+
+const OperationDBRestore Operation = "db restore"
+
+type RestoreDatabaseRequest struct {
+	Selector  Selector
+	Name      string
+	File      string
+	Filestore string
+	Replace   bool
+	// NoNeutralize and KeepIdentity skip the two adaptations of a restore
+	// (ADR 0012 §7, A1.2).
+	NoNeutralize bool
+	KeepIdentity bool
+	// Confirm is asked once when NAME exists and Replace is set; nil or
+	// false means not confirmed (ADR 0011 A1).
+	Confirm  func(ctx context.Context, question string) (bool, error)
+	Wait     WaitOptions
+	Reporter Reporter
+}
+
+type RestoreDatabaseResult struct {
+	Environment string   `yaml:"environment" json:"environment"`
+	Name        string   `yaml:"name" json:"name"`
+	Series      string   `yaml:"series" json:"series"`
+	URL         string   `yaml:"url,omitempty" json:"url,omitempty"`
+	Formats     []string `yaml:"formats" json:"formats"`
+	// Filestore is false when the dataset was restored with an empty one.
+	Filestore   bool                       `yaml:"filestore" json:"filestore"`
+	Neutralized bool                       `yaml:"neutralized" json:"neutralized"`
+	Replaced    bool                       `yaml:"replaced" json:"replaced"`
+	Identity    string                     `yaml:"identity" json:"identity"`
+	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
+}
+
+const restoreTargetScript = `CREATE DATABASE :"name" OWNER :"role" ENCODING 'unicode' LC_COLLATE 'C' TEMPLATE template0;
+`
+
+const renameScript = `ALTER DATABASE :"from" RENAME TO :"to";
+`
+
+// filestoreExtractScript extracts the tar on stdin into $1, as the
+// container user, whatever owners and modes the tar names.
+const filestoreExtractScript = `mkdir -p "$1" && tar -x --no-same-owner --no-same-permissions -C "$1"`
+
+// restorePlan is what the host learned about the files before the lock.
+type restorePlan struct {
+	db        archive.Database
+	filestore archive.Format // "" when none was given
+	formats   []string
+}
+
+// RestoreDatabase restores a dataset beside, hidden, adapts it, then
+// replaces NAME (ADR 0012 §7, A1, A2.4). Every refusal that the files
+// allow happens on the host before any change.
+func (s WorkspaceService) RestoreDatabase(ctx context.Context, req RestoreDatabaseRequest) (RestoreDatabaseResult, error) {
+	result := RestoreDatabaseResult{Name: req.Name, Formats: []string{}, Identity: "new"}
+	if req.KeepIdentity {
+		result.Identity = "kept"
+	}
+	if err := validDatasetName(req.Name); err != nil {
+		return result, err
+	}
+	o, err := s.observeBinding(req.Selector)
+	if err != nil {
+		return result, err
+	}
+	plan, err := planRestore(req, o.cfg)
+	if err != nil {
+		return result, err
+	}
+	result.Formats = plan.formats
+	if !o.bound {
+		return result, WithHint(fmt.Errorf("%w: environment %q has never been started", ErrNotRunning, o.cfg.EnvironmentName),
+			"run odooboat up")
+	}
+	tracker := newTracker(req.Reporter)
+	err = s.withEnvironment(ctx, req.Selector, OperationDBRestore, req.Wait, req.Reporter, func(ctx context.Context, env LockedEnvironment) error {
+		result.Environment, result.Preferences = env.Name, env.Preferences
+		b, err := boundFromLocked(env)
+		if err != nil {
+			return err
+		}
+		pg, err := b.running(ctx, runtime.RolePostgres)
+		if err != nil {
+			return err
+		}
+		odoo, err := b.running(ctx, runtime.RoleOdoo)
+		if err != nil {
+			return err
+		}
+		result.URL = odooURL(odoo)
+		return s.restoreDataset(ctx, b, pg, odoo, req, plan, &result, tracker)
+	})
+	return result, err
+}
+
+// planRestore detects and checks the files on the host.
+func planRestore(req RestoreDatabaseRequest, cfg config.ResolvedConfig) (restorePlan, error) {
+	var plan restorePlan
+	db, err := archive.DetectDatabase(req.File)
+	if err != nil {
+		return plan, fmt.Errorf("%w: reading %s: %w", ErrDatabase, req.File, err)
+	}
+	if err := db.Supported(); err != nil {
+		return plan, fmt.Errorf("%w: %w", ErrDatabase, err)
+	}
+	plan.db, plan.formats = db, []string{string(db.Format)}
+	switch db.Format {
+	case archive.OdooZip:
+		if req.Filestore != "" {
+			return plan, fmt.Errorf("%w: --filestore cannot be used with an Odoo zip, which carries its own filestore", ErrDatabase)
+		}
+		if m := db.Manifest; m != nil && m.MajorVersion != cfg.OdooVersion {
+			return plan, WithHint(fmt.Errorf("%w: the backup is Odoo %s; environment %q runs %s",
+				ErrIncompatibleData, m.MajorVersion, cfg.EnvironmentName, cfg.OdooVersion),
+				"odooboat does not migrate datasets between series")
+		}
+		if cfg.Postgres == 12 {
+			return plan, WithHint(fmt.Errorf("%w: an Odoo zip holds plain SQL, which PostgreSQL 12's psql cannot restore safely (no \\restrict)",
+				ErrDatabase), "configure PostgreSQL 13 or later")
+		}
+		z, err := archive.OpenOdooZip(db.Path)
+		if err != nil {
+			return plan, fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+		defer z.Close()
+		if err := archive.CheckOdooZipFilestore(z.Filestore()); err != nil {
+			return plan, fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+	case archive.PgCustom:
+		if err := archive.CheckArchive(db.Archive, cfg.Postgres); err != nil {
+			return plan, fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+	}
+	if req.Filestore != "" {
+		format, err := archive.DetectFilestore(req.Filestore)
+		if err != nil {
+			return plan, fmt.Errorf("%w: reading %s: %w", ErrDatabase, req.Filestore, err)
+		}
+		if format == archive.Unknown {
+			return plan, fmt.Errorf("%w: %s is not a filestore directory, zip, tar or tar.gz", ErrDatabase, req.Filestore)
+		}
+		if err := archive.CheckFilestore(format, req.Filestore); err != nil {
+			return plan, fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+		plan.filestore = format
+		plan.formats = append(plan.formats, string(format))
+	}
+	return plan, nil
+}
+
+func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment, pg, odoo runtime.ContainerInfo,
+	req RestoreDatabaseRequest, plan restorePlan, result *RestoreDatabaseResult, t *tracker) error {
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return err
+	}
+	exists := slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == req.Name })
+	if exists {
+		if !req.Replace {
+			return WithHint(fmt.Errorf("%w: database %q already exists", ErrConflict, req.Name), "add --replace to overwrite it")
+		}
+		if req.Confirm == nil {
+			return fmt.Errorf("%w: replacing %q needs a confirmation", ErrNotConfirmed, req.Name)
+		}
+		ok, err := req.Confirm(ctx, fmt.Sprintf("Replace database %q with the content of %s?", req.Name, filepath.Base(req.File)))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("%w: database %q was not replaced", ErrNotConfirmed, req.Name)
+		}
+	}
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
+		return err
+	}
+	tmp, err := restoreName(dbs)
+	if err != nil {
+		return err
+	}
+	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: req.Name})
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, restoreTargetScript, map[string]string{"name": tmp, "role": envspec.StagingRole}); err != nil {
+		run.finish(ctx, err)
+		return err
+	}
+	fail := func(cause error) error {
+		if ctx.Err() != nil {
+			cause = leftInPreparation("restore", tmp, ctx.Err())
+		} else {
+			cause = b.cleanUpCreation(ctx, pg, odoo, tmp, cause, t)
+		}
+		run.finish(ctx, cause)
+		return cause
+	}
+
+	if err := b.loadDatabase(ctx, pg, tmp, plan.db); err != nil {
+		return fail(err)
+	}
+	files, err := b.loadFilestore(ctx, odoo, tmp, req, plan)
+	if err != nil {
+		return fail(err)
+	}
+	result.Filestore = files > 0
+	series, err := b.databaseSeries(ctx, pg, tmp)
+	switch {
+	case err != nil:
+		return fail(err)
+	case series == "":
+		return fail(fmt.Errorf("%w: the restored database is not an Odoo database", ErrIncompatibleData))
+	case series != b.cfg.OdooVersion:
+		return fail(WithHint(fmt.Errorf("%w: the restored database is Odoo %s; environment %q runs %s",
+			ErrIncompatibleData, series, b.cfg.EnvironmentName, b.cfg.OdooVersion), "odooboat does not migrate datasets between series"))
+	}
+	result.Series = series
+	if neutralize, reset := !req.NoNeutralize, !req.KeepIdentity; neutralize || reset {
+		report, log, err := b.runAdaptHelper(ctx, odoo, tmp, neutralize, reset)
+		if err != nil {
+			err = fail(err)
+			if log != "" && ctx.Err() == nil {
+				err = fmt.Errorf("%w\nlast lines of Odoo's log:\n%s", err, log)
+			}
+			return err
+		}
+		result.Neutralized = report.Neutralized
+	}
+
+	// From here on, the restored data is never removed by failure handling.
+	keep := func(err error, where string) error {
+		run.finish(ctx, err)
+		return WithHint(err, where)
+	}
+	inTmp := fmt.Sprintf("the restored data is in %s; restore again once the cause is fixed, or remove it with odooboat db drop %s", tmp, tmp)
+	if exists {
+		parts, err := b.datasetParts(ctx, pg, odoo, req.Name)
+		if err == nil {
+			_, err = b.dropDataset(ctx, pg, odoo, req.Name, parts, t)
+		}
+		if err != nil {
+			return keep(err, inTmp)
+		}
+		result.Replaced = true
+	}
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, renameScript, map[string]string{"from": tmp, "to": req.Name}); err != nil {
+		return keep(err, inTmp)
+	}
+	hidden := fmt.Sprintf("the restored data is in %s, still hidden from Odoo", req.Name)
+	if has, err := b.pathExists(ctx, odoo, filestorePath(tmp)); err != nil {
+		return keep(err, hidden)
+	} else if has {
+		if err := b.moveFilestore(ctx, odoo, tmp, req.Name); err != nil {
+			return keep(err, hidden)
+		}
+	}
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, publishScript, map[string]string{"name": req.Name, "owner": envspec.PostgresUser}); err != nil {
+		return keep(err, hidden)
+	}
+	source := filepath.Base(req.File)
+	if req.Filestore != "" {
+		source += " + " + filepath.Base(req.Filestore)
+	}
+	record := datasetRecord{Schema: 1, Origin: recordOrigin{Kind: "restored", Source: source, Time: time.Now().UTC()},
+		Odooboat: s.version, Series: series, Formats: plan.formats}
+	if result.Neutralized {
+		record.Neutralized = &recordNeutralized{Time: record.Origin.Time}
+	}
+	if err := b.writeRecord(ctx, odoo, req.Name, record); err != nil {
+		return keep(fmt.Errorf("database %q was restored, but its record could not be written: %w", req.Name, err),
+			"db list will show its provenance as unknown")
+	}
+	run.finishAs(OutcomeDone)
+	return nil
+}
+
+// restoreName picks an ob-restore- name not in dbs.
+func restoreName(dbs []databaseInfo) (string, error) {
+	for range 2 {
+		b := make([]byte, 4)
+		if _, err := rand.Read(b); err != nil {
+			return "", err
+		}
+		name := config.ReservedDatabasePrefixes[1] + hex.EncodeToString(b)
+		if !slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == name }) {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("%w: no free restore name", ErrDatabase)
+}
+
+// loadDatabase streams the database part into tmp, in the postgres container.
+func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database) error {
+	var cmd []string
+	var produce func(io.Writer) error
+	switch db.Format {
+	case archive.OdooZip:
+		key, err := archive.RestrictKey()
+		if err != nil {
+			return err
+		}
+		cmd = []string{"psql", "-X", "-q", "-U", envspec.PostgresUser, "-v", "ON_ERROR_STOP=1", "-d", tmp, "-f", "-"}
+		produce = func(w io.Writer) error {
+			z, err := archive.OpenOdooZip(db.Path)
+			if err != nil {
+				return err
+			}
+			defer z.Close()
+			r, err := z.DumpSQL()
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			// psql runs it first, so the file cannot run meta-commands.
+			if _, err := io.WriteString(w, "\\restrict "+key+"\n"); err != nil {
+				return err
+			}
+			return archive.FilterRestrict(w, r)
+		}
+	case archive.PgCustom:
+		cmd = []string{"pg_restore", "-U", envspec.PostgresUser, "--no-owner", "--no-acl", "--exit-on-error", "-d", tmp}
+		produce = func(w io.Writer) error {
+			f, err := os.Open(db.Path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = io.Copy(w, f)
+			return err
+		}
+	default:
+		return fmt.Errorf("%w: format %s", ErrDatabase, db.Format)
+	}
+	stderr := &lastLines{max: 50}
+	exit, err := b.pipeExec(ctx, pg, postgresSystemUser, cmd, produce, stderr)
+	if err != nil {
+		return err
+	}
+	if exit != 0 {
+		return fmt.Errorf("%w: loading the database failed (%s exited %d): %s", ErrDatabase, cmd[0], exit, stderr.String())
+	}
+	return nil
+}
+
+// loadFilestore streams the filestore part, if any, into tmp's filestore.
+func (b boundEnvironment) loadFilestore(ctx context.Context, odoo runtime.ContainerInfo, tmp string,
+	req RestoreDatabaseRequest, plan restorePlan) (int, error) {
+	var produce func(io.Writer) error
+	files := 0
+	switch {
+	case plan.db.Format == archive.OdooZip:
+		produce = func(w io.Writer) error {
+			z, err := archive.OpenOdooZip(plan.db.Path)
+			if err != nil {
+				return err
+			}
+			defer z.Close()
+			entries := z.Filestore()
+			files, err = archive.WriteOdooZipFilestoreTar(w, entries)
+			return err
+		}
+	case plan.filestore != "":
+		produce = func(w io.Writer) error {
+			var err error
+			files, err = archive.WriteFilestoreTar(w, plan.filestore, req.Filestore)
+			return err
+		}
+	default:
+		return 0, nil
+	}
+	stderr := &lastLines{max: 50}
+	exit, err := b.pipeExec(ctx, odoo, "", []string{"sh", "-c", filestoreExtractScript, "sh", filestorePath(tmp)}, produce, stderr)
+	if err != nil {
+		return files, err
+	}
+	if exit != 0 {
+		return files, fmt.Errorf("%w: extracting the filestore failed (tar exited %d): %s", ErrDatabase, exit, stderr.String())
+	}
+	return files, nil
+}
+
+// errCommandEnded unblocks a producer whose command stopped reading.
+var errCommandEnded = errors.New("the command stopped reading its input")
+
+// pipeExec runs cmd in container c with stdin fed by produce. An error of
+// produce, such as an unsafe filestore entry, wins over the exit code it
+// causes.
+func (b boundEnvironment) pipeExec(ctx context.Context, c runtime.ContainerInfo, user string, cmd []string,
+	produce func(io.Writer) error, stderr io.Writer) (int, error) {
+	pr, pw := io.Pipe()
+	produced := make(chan error, 1)
+	go func() {
+		err := produce(pw)
+		pw.CloseWithError(err)
+		produced <- err
+	}()
+	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: cmd, User: user, Stdin: pr, Stderr: stderr})
+	pr.CloseWithError(errCommandEnded)
+	perr := <-produced
+	if err != nil {
+		return 0, err
+	}
+	if perr != nil && !errors.Is(perr, errCommandEnded) {
+		return 0, fmt.Errorf("%w: %w", ErrDatabase, perr)
+	}
+	return result.ExitCode, nil
+}
+
+// moveFilestore renames tmp's filestore to name's.
+func (b boundEnvironment) moveFilestore(ctx context.Context, odoo runtime.ContainerInfo, tmp, name string) error {
+	var errOut strings.Builder
+	result, err := b.containers.ExecContainer(ctx, odoo.ID, runtime.ExecRequest{
+		Cmd: []string{"mv", "-T", "--", filestorePath(tmp), filestorePath(name)}, Stderr: &errOut})
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("%w: moving the filestore exited %d: %s", ErrDatabase, result.ExitCode, strings.TrimSpace(errOut.String()))
+	}
+	return nil
+}
