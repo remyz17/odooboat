@@ -78,3 +78,19 @@ func (d dbCreateText) RenderText(p *ui.Printer) error {
 	p.Rows(rows...)
 	return p.Err()
 }
+
+type dbCloneText app.CloneDatabaseResult
+
+func (d dbCloneText) RenderText(p *ui.Printer) error {
+	p.Headline(d.Target, "cloned", ui.ToneDone)
+	neutralized := "no"
+	if d.Neutralized {
+		neutralized = "yes"
+	}
+	rows := [][]string{{"from", d.Source}, {"series", d.Series}, {"neutralized", neutralized}}
+	if d.URL != "" {
+		rows = append(rows, []string{"open", d.URL})
+	}
+	p.Rows(rows...)
+	return p.Err()
+}

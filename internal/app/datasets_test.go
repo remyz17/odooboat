@@ -537,6 +537,10 @@ func TestListDatabases(t *testing.T) {
 	if scripts := fake.scriptsTo("shut"); len(scripts) != 0 {
 		t.Fatalf("a closed database was queried: %q", scripts)
 	}
+	wantWarning := `database "shut" is closed to connections; reopen it with: odooboat psql -d postgres -- -c 'ALTER DATABASE "shut" ALLOW_CONNECTIONS true'`
+	if !slices.Contains(result.Warnings, wantWarning) {
+		t.Fatalf("warnings = %q", result.Warnings)
+	}
 
 	f.rewrite("  database:\n    name: legacy\n")
 	result, err = f.list()

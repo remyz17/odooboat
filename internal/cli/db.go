@@ -14,7 +14,8 @@ func newDBCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		Args:  noSubcommand,
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newDBListCommand(deps, global), newDBCreateCommand(deps, global), newDBDropCommand(deps, global))
+	cmd.AddCommand(newDBListCommand(deps, global), newDBCreateCommand(deps, global),
+		newDBCloneCommand(deps, global), newDBDropCommand(deps, global))
 	return cmd
 }
 
@@ -107,6 +108,33 @@ func newDBCreateCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 	flags.StringVar(&opts.Country, "country", "", "two-letter country of the main company")
 	flags.StringVar(&opts.Login, "login", "", "login of the admin user (default admin)")
 	flags.StringVar(&opts.Password, "password", "", "password of the admin user (default admin)")
+	addOverrideFlags(cmd)
+	return cmd
+}
+
+func newDBCloneCommand(deps Dependencies, global *globalFlags) *cobra.Command {
+	var neutralize bool
+	cmd := &cobra.Command{
+		Use:   "clone SOURCE TARGET",
+		Short: "Copy a database of the running environment, with its filestore, under a new name",
+		Long: "Copy a database and its filestore. The source is closed to connections during\n" +
+			"the copy, then reopened. The copy gets a new database.secret, database.uuid,\n" +
+			"database.create_date and web.base.url, and stays hidden from Odoo until then.\n" +
+			"--neutralize runs Odoo's neutralization on the copy. An interrupted clone leaves\n" +
+			"the copy in preparation, for odooboat db drop TARGET.",
+		Args: exactArgs(2, "the source and target database names"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			result, err := deps.datasets().CloneDatabase(cmd.Context(), app.CloneDatabaseRequest{
+				Selector: global.selector(cmd, deps), Source: args[0], Target: args[1], Neutralize: neutralize,
+				Wait: lockWait, Reporter: global.reporter(),
+			})
+			if err != nil {
+				return err
+			}
+			return global.print(deps, result, dbCloneText(result), nil)
+		},
+	}
+	cmd.Flags().BoolVar(&neutralize, "neutralize", false, "run Odoo's neutralization on the copy")
 	addOverrideFlags(cmd)
 	return cmd
 }
