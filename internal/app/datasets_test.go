@@ -98,6 +98,8 @@ type pgFake struct {
 	extracted map[string][]string
 	// dumpFail and manifestFail make pg_dump and the helper manifest fail.
 	dumpFail, manifestFail bool
+	// tarExit is the exit code of tar -c (1: a file changed while read).
+	tarExit int
 }
 
 type adaptCall struct {
@@ -163,16 +165,24 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 		}
 		return "-- dump of " + db + "\nSET a;\n", 0
 	}
-	if req.Cmd[0] == "tar" && len(req.Cmd) > 3 && req.Cmd[1] == "-c" {
+	if req.Cmd[0] == "tar" && slices.Contains(req.Cmd, "-c") {
 		var buf bytes.Buffer
 		w := tar.NewWriter(&buf)
 		w.WriteHeader(&tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0o755})
-		if p.filestores[path.Base(req.Cmd[3])] {
+		if p.filestores[path.Base(req.Cmd[slices.Index(req.Cmd, "-C")+1])] {
 			w.WriteHeader(&tar.Header{Name: "./aa/", Typeflag: tar.TypeDir, Mode: 0o755})
 			w.WriteHeader(&tar.Header{Name: "./aa/x", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1})
 			w.Write([]byte("1"))
 		}
 		w.Close()
+		if p.tarExit >= 2 {
+			return "tar: fatal\n", p.tarExit
+		}
+		if p.tarExit == 1 {
+			// GNU tar still writes the archive; only the warning is on stderr.
+			req.Stdout.Write(buf.Bytes())
+			return "tar: ./aa: file changed as we read it\n", 1
+		}
 		return buf.String(), 0
 	}
 	if req.Cmd[0] == "pg_restore" {
