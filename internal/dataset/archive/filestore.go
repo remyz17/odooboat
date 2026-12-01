@@ -21,8 +21,43 @@ import (
 // not a plain file or directory.
 var ErrUnsafeEntry = errors.New("unsafe filestore entry")
 
+// ErrNotFilestore: a source whose top level is not Odoo's filestore
+// layout, such as a doubled wrapper directory.
+var ErrNotFilestore = errors.New("not an Odoo filestore")
+
 // shardName is the shape of Odoo's own filestore directories.
 var shardName = regexp.MustCompile(`^[0-9a-f]{2}$`)
+
+// odooTop reports whether a top-level name belongs in a filestore: a shard
+// or Odoo's garbage-collection checklist.
+func odooTop(name string) bool { return shardName.MatchString(name) || name == "checklist" }
+
+// junk reports metadata that archivers add beside the data: macOS's
+// __MACOSX tree, .DS_Store and AppleDouble ._ files. It is never restored.
+func junk(name string) bool {
+	segments := strings.Split(strings.ReplaceAll(name, `\`, "/"), "/")
+	if slices.Contains(segments, "__MACOSX") {
+		return true
+	}
+	base := path.Base(strings.TrimSuffix(strings.ReplaceAll(name, `\`, "/"), "/"))
+	return base == ".DS_Store" || strings.HasPrefix(base, "._")
+}
+
+// checkLayout refuses a source whose top level, once strip is removed, is
+// not shards and the checklist.
+func checkLayout(names []string, strip string) error {
+	for _, n := range names {
+		rel := stripWrapper(strings.TrimSuffix(n, "/"), strip)
+		if rel == "" {
+			continue
+		}
+		top, _, _ := strings.Cut(rel, "/")
+		if !odooTop(top) {
+			return fmt.Errorf("%w: top-level entry %q is not one of Odoo's filestore directories", ErrNotFilestore, top)
+		}
+	}
+	return nil
+}
 
 // entry is one filestore entry, whatever its source.
 type entry struct {
@@ -59,6 +94,12 @@ func clean(name string) (string, error) {
 func walk(format Format, src string, fn func(entry) error) error {
 	switch format {
 	case Dir:
+		// WalkDir does not follow a symlinked root.
+		root, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			return err
+		}
+		src = root
 		return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -171,10 +212,13 @@ func wrapper(names []string) string {
 	return top + "/"
 }
 
-// names lists the cleaned names of a source, checking each.
+// names lists the cleaned names of a source, checking each; junk is left out.
 func names(format Format, src string, strip string) ([]string, error) {
 	var out []string
 	err := walk(format, src, func(e entry) error {
+		if junk(e.name) {
+			return nil
+		}
 		name, err := clean(e.name)
 		if err != nil {
 			return err
@@ -193,16 +237,33 @@ func names(format Format, src string, strip string) ([]string, error) {
 // CheckFilestore walks a filestore source and returns its first unsafe
 // entry, without writing anything.
 func CheckFilestore(format Format, src string) error {
-	_, err := names(format, src, "")
-	return err
+	all, err := names(format, src, "")
+	if err != nil {
+		return err
+	}
+	return checkLayout(all, wrapper(all))
 }
 
 // CheckOdooZipFilestore does the same for an Odoo zip's filestore entries.
 func CheckOdooZipFilestore(files []*zip.File) error {
-	return walkZip(files, func(e entry) error {
-		_, err := clean(strings.TrimPrefix(e.name, "filestore/"))
+	var all []string
+	err := walkZip(files, func(e entry) error {
+		if junk(e.name) {
+			return nil
+		}
+		name, err := clean(strings.TrimPrefix(e.name, "filestore/"))
+		if err == nil && name != "" {
+			if e.dir {
+				name += "/"
+			}
+			all = append(all, name)
+		}
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	return checkLayout(all, "")
 }
 
 // WriteFilestoreTar writes a filestore source as a tar of regular files and
@@ -214,9 +275,15 @@ func WriteFilestoreTar(dst io.Writer, format Format, src string) (int, error) {
 		return 0, err
 	}
 	strip := wrapper(all)
+	if err := checkLayout(all, strip); err != nil {
+		return 0, err
+	}
 	w := tar.NewWriter(dst)
 	files := 0
 	err = walk(format, src, func(e entry) error {
+		if junk(e.name) {
+			return nil
+		}
 		name, err := clean(e.name)
 		if err != nil {
 			return err
@@ -234,9 +301,15 @@ func WriteFilestoreTar(dst io.Writer, format Format, src string) (int, error) {
 // WriteOdooZipFilestoreTar writes an Odoo zip's filestore entries as a tar,
 // without the filestore/ prefix.
 func WriteOdooZipFilestoreTar(dst io.Writer, entries []*zip.File) (int, error) {
+	if err := CheckOdooZipFilestore(entries); err != nil {
+		return 0, err
+	}
 	w := tar.NewWriter(dst)
 	files := 0
 	err := walkZip(entries, func(e entry) error {
+		if junk(e.name) {
+			return nil
+		}
 		name, err := clean(strings.TrimPrefix(e.name, "filestore/"))
 		if err != nil {
 			return err

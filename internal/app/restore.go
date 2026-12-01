@@ -193,6 +193,19 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 			return fmt.Errorf("%w: database %q was not replaced", ErrNotConfirmed, req.Name)
 		}
 	}
+	if !exists {
+		// A stale filestore or record would be taken for the restored
+		// dataset's, or block moving its filestore into place.
+		parts, err := b.datasetParts(ctx, pg, odoo, req.Name)
+		if err != nil {
+			return err
+		}
+		if !parts.none() {
+			if _, err := b.dropDataset(ctx, pg, odoo, req.Name, parts, t); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
 		return err
 	}
@@ -246,16 +259,25 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		result.Neutralized = report.Neutralized
 	}
 
-	// From here on, the restored data is never removed by failure handling.
+	// From here on, the restored data is never removed by failure handling,
+	// and a failure says what already completed (ADR 0012 §7).
+	var done []ResourceReport
 	keep := func(err error, where string) error {
+		if result.Replaced {
+			err = fmt.Errorf("%w; the previous database %q was removed", err, req.Name)
+		}
 		run.finish(ctx, err)
-		return WithHint(err, where)
+		return partial(WithHint(err, where), done)
 	}
-	inTmp := fmt.Sprintf("the restored data is in %s; restore again once the cause is fixed, or remove it with odooboat db drop %s", tmp, tmp)
+	inTmp := fmt.Sprintf("the restored data is in %s, still hidden from Odoo; remove it with odooboat db drop %s, or restore again once the cause is fixed", tmp, tmp)
 	if exists {
 		parts, err := b.datasetParts(ctx, pg, odoo, req.Name)
+		var removed []ResourceKind
 		if err == nil {
-			_, err = b.dropDataset(ctx, pg, odoo, req.Name, parts, t)
+			removed, err = b.dropDataset(ctx, pg, odoo, req.Name, parts, t)
+		}
+		for _, kind := range removed {
+			done = append(done, ResourceReport{Name: req.Name + " " + string(kind), Action: ActionRemoved})
 		}
 		if err != nil {
 			return keep(err, inTmp)
@@ -265,6 +287,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, renameScript, map[string]string{"from": tmp, "to": req.Name}); err != nil {
 		return keep(err, inTmp)
 	}
+	done = append(done, ResourceReport{Name: tmp + " renamed to " + req.Name, Action: ActionReplaced})
 	hidden := fmt.Sprintf("the restored data is in %s, still hidden from Odoo", req.Name)
 	if has, err := b.pathExists(ctx, odoo, filestorePath(tmp)); err != nil {
 		return keep(err, hidden)

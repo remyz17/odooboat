@@ -307,3 +307,47 @@ func TestRestoreDatabaseInterrupted(t *testing.T) {
 		t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
 	}
 }
+
+// A filestore or record left by an earlier failed drop must not be taken
+// for the restored dataset's.
+func TestRestoreClearsStaleParts(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	for name, req := range map[string]RestoreDatabaseRequest{
+		"with a filestore":    {File: odooZipFile(t, "18.0", map[string]string{"aa/x": "1"})},
+		"without a filestore": {File: customDump(t, 15)},
+	} {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.filestores["prod"], fake.records["prod"] = true, true
+		fake.recordContent["prod"] = `{"stale": true}`
+		req.Name = "prod"
+		result, err := f.restore(context.Background(), req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(fake.recordContent["prod"], "stale") {
+			t.Errorf("%s: stale record kept", name)
+		}
+		if fake.filestores["prod"] != result.Filestore {
+			t.Errorf("%s: filestore present %v, result says %v", name, fake.filestores["prod"], result.Filestore)
+		}
+	}
+}
+
+// A failure after the old dataset is dropped says so.
+func TestRestoreReplaceFailureSaysWhatCompleted(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("17.0.1.3")})
+	fake.filestores["prod"] = true
+	fake.failOn = "RENAME"
+	_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Replace: true, Confirm: yes})
+	var partialErr *PartialError
+	if !errors.As(err, &partialErr) || !strings.Contains(partialErr.Completed(), "database") {
+		t.Fatalf("err = %v, want a partial error naming the removed database", err)
+	}
+	tmp := tmpDatabases(fake)
+	if !strings.Contains(err.Error(), `database "prod" was removed`) || len(tmp) != 1 || !strings.Contains(Hint(err), tmp[0]) {
+		t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
+	}
+}
