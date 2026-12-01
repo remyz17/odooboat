@@ -276,9 +276,13 @@ type DropDatabaseResult struct {
 // dropScript closes the database to new connections, ends its sessions,
 // then drops it; it works on PostgreSQL 12, which lacks DROP ... WITH
 // (FORCE). A failed DROP leaves it closed, and db drop again finishes.
-const dropScript = `ALTER DATABASE :"name" ALLOW_CONNECTIONS false;
+const dropScript = quiesceScript + `DROP DATABASE :"name";
+`
+
+// quiesceScript closes a database to new connections and ends its sessions;
+// termination is asynchronous, so a caller that needs none waits for them.
+const quiesceScript = `ALTER DATABASE :"name" ALLOW_CONNECTIONS false;
 SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = :'name' AND pid <> pg_backend_pid();
-DROP DATABASE :"name";
 `
 
 // readRecords reads every dataset record through the helper; an unreadable
