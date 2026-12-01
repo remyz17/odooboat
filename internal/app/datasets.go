@@ -329,20 +329,11 @@ func (s WorkspaceService) DropDatabase(ctx context.Context, req DropDatabaseRequ
 			return err
 		}
 
-		dbs, err := b.listDatabases(ctx, pg)
+		parts, err := b.datasetParts(ctx, pg, odoo, req.Name)
 		if err != nil {
 			return err
 		}
-		hasDatabase := slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == req.Name })
-		hasFilestore, err := b.pathExists(ctx, odoo, filestorePath(req.Name))
-		if err != nil {
-			return err
-		}
-		hasRecord, err := b.pathExists(ctx, odoo, recordPath(req.Name))
-		if err != nil {
-			return err
-		}
-		if !hasDatabase && !hasFilestore && !hasRecord {
+		if parts.none() {
 			return WithHint(fmt.Errorf("%w: environment %q has no database %q", ErrDatabase, env.Name, req.Name), "odooboat db list")
 		}
 
@@ -356,41 +347,69 @@ func (s WorkspaceService) DropDatabase(ctx context.Context, req DropDatabaseRequ
 		if !confirmed {
 			return fmt.Errorf("%w: database %q was not dropped", ErrNotConfirmed, req.Name)
 		}
-
-		var done []ResourceReport
-		remove := func(kind ResourceKind, present bool, do func() error) error {
-			if !present {
-				return nil
-			}
-			run := tracker.start("", StepRemove, Subject{Kind: kind, Name: req.Name})
-			err := do()
-			run.finish(ctx, err)
-			if err != nil {
-				// partial's default hint names up, which never finishes a drop.
-				if Hint(err) == "" {
-					err = WithHint(err, "run odooboat db drop "+req.Name+" again to finish, once the cause is fixed")
-				}
-				return partial(err, done)
-			}
-			result.Removed = append(result.Removed, kind)
-			done = append(done, ResourceReport{Name: string(kind), Action: ActionRemoved})
-			return nil
-		}
-		if err := remove(ResourceDatabase, hasDatabase, func() error {
-			_, err := b.runSQL(ctx, pg, maintenanceDatabase, dropScript, map[string]string{"name": req.Name})
-			if err != nil && b.closedNow(ctx, pg, req.Name) {
-				err = fmt.Errorf("%w; database %q is left closed to connections", err, req.Name)
-			}
-			return err
-		}); err != nil {
-			return err
-		}
-		if err := remove(ResourceFilestore, hasFilestore, func() error { return b.removePath(ctx, odoo, filestorePath(req.Name)) }); err != nil {
-			return err
-		}
-		return remove(ResourceDatasetRecord, hasRecord, func() error { return b.removePath(ctx, odoo, recordPath(req.Name)) })
+		removed, err := b.dropDataset(ctx, pg, odoo, req.Name, parts, tracker)
+		result.Removed = append(result.Removed, removed...)
+		return err
 	})
 	return result, err
+}
+
+// datasetParts are the parts of a dataset that exist.
+type datasetParts struct{ database, filestore, record bool }
+
+func (p datasetParts) none() bool { return !p.database && !p.filestore && !p.record }
+
+func (b boundEnvironment) datasetParts(ctx context.Context, pg, odoo runtime.ContainerInfo, name string) (datasetParts, error) {
+	var parts datasetParts
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return parts, err
+	}
+	parts.database = slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == name })
+	if parts.filestore, err = b.pathExists(ctx, odoo, filestorePath(name)); err != nil {
+		return parts, err
+	}
+	parts.record, err = b.pathExists(ctx, odoo, recordPath(name))
+	return parts, err
+}
+
+// dropDataset removes the parts of dataset name that exist, in order:
+// database, filestore, record (ADR 0012 §8). It asks nothing; a failure
+// after a removal is partial and says how to finish.
+func (b boundEnvironment) dropDataset(ctx context.Context, pg, odoo runtime.ContainerInfo, name string, parts datasetParts, tracker *tracker) ([]ResourceKind, error) {
+	removed := []ResourceKind{}
+	var done []ResourceReport
+	remove := func(kind ResourceKind, present bool, do func() error) error {
+		if !present {
+			return nil
+		}
+		run := tracker.start("", StepRemove, Subject{Kind: kind, Name: name})
+		err := do()
+		run.finish(ctx, err)
+		if err != nil {
+			// partial's default hint names up, which never finishes a drop.
+			if Hint(err) == "" {
+				err = WithHint(err, "run odooboat db drop "+name+" again to finish, once the cause is fixed")
+			}
+			return partial(err, done)
+		}
+		removed = append(removed, kind)
+		done = append(done, ResourceReport{Name: string(kind), Action: ActionRemoved})
+		return nil
+	}
+	if err := remove(ResourceDatabase, parts.database, func() error {
+		_, err := b.runSQL(ctx, pg, maintenanceDatabase, dropScript, map[string]string{"name": name})
+		if err != nil && b.closedNow(ctx, pg, name) {
+			err = fmt.Errorf("%w; database %q is left closed to connections", err, name)
+		}
+		return err
+	}); err != nil {
+		return removed, err
+	}
+	if err := remove(ResourceFilestore, parts.filestore, func() error { return b.removePath(ctx, odoo, filestorePath(name)) }); err != nil {
+		return removed, err
+	}
+	return removed, remove(ResourceDatasetRecord, parts.record, func() error { return b.removePath(ctx, odoo, recordPath(name)) })
 }
 
 // boundFromLocked views a locked environment as a bound one, to share the
