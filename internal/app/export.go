@@ -1,0 +1,212 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/remyz17/odooboat/internal/config"
+	"github.com/remyz17/odooboat/internal/dataset/archive"
+	"github.com/remyz17/odooboat/internal/envspec"
+	"github.com/remyz17/odooboat/internal/runtime"
+)
+
+type ExportDatabaseRequest struct {
+	Selector Selector
+	Name     string
+	// File is the zip to write, absolute; Force replaces an existing one.
+	File     string
+	Force    bool
+	Reporter Reporter
+}
+
+type ExportDatabaseResult struct {
+	Environment string                     `yaml:"environment" json:"environment"`
+	Name        string                     `yaml:"name" json:"name"`
+	File        string                     `yaml:"file" json:"file"`
+	Series      string                     `yaml:"series" json:"series"`
+	Size        int64                      `yaml:"size" json:"size"`
+	Files       int                        `yaml:"files" json:"files"`
+	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
+}
+
+type manifestReport struct {
+	Protocol int             `json:"protocol"`
+	OK       bool            `json:"ok"`
+	Manifest json.RawMessage `json:"manifest"`
+	Problems []string        `json:"problems"`
+}
+
+// ExportDatabase writes a dataset as an Odoo zip (ADR 0012 §12, A4.1). It
+// changes nothing, so it takes no lock and does not quiesce: pg_dump's
+// snapshot, then the filestore, as Odoo's own backup does. FILE appears
+// only once complete.
+func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabaseRequest) (ExportDatabaseResult, error) {
+	result := ExportDatabaseResult{Name: req.Name, File: req.File}
+	dir := filepath.Dir(req.File)
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return result, fmt.Errorf("%w: directory %s does not exist", ErrDatabase, dir)
+	}
+	if info, err := os.Stat(req.File); err == nil {
+		if info.IsDir() {
+			return result, fmt.Errorf("%w: %s is a directory", ErrDatabase, req.File)
+		}
+		if !req.Force {
+			return result, WithHint(fmt.Errorf("%w: %s already exists", ErrConflict, req.File), "add --force to overwrite it")
+		}
+	}
+
+	b, release, err := s.connectBound(ctx, req.Selector)
+	if err != nil {
+		return result, err
+	}
+	defer release()
+	result.Environment, result.Preferences = b.cfg.EnvironmentName, b.cfg.Preferences
+	pg, err := b.running(ctx, runtime.RolePostgres)
+	if err != nil {
+		return result, err
+	}
+	odoo, err := b.running(ctx, runtime.RoleOdoo)
+	if err != nil {
+		return result, err
+	}
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return result, err
+	}
+	i := slices.IndexFunc(dbs, func(d databaseInfo) bool { return d.Name == req.Name })
+	switch {
+	case i < 0:
+		return result, WithHint(fmt.Errorf("%w: database %q does not exist", ErrDatabase, req.Name), "odooboat db list")
+	case datasetState(dbs[i]) != DatasetReady:
+		return result, WithHint(fmt.Errorf("%w: database %q is %s; only a ready database can be exported",
+			ErrDatabase, req.Name, datasetState(dbs[i])), "odooboat db list")
+	}
+	if err := b.checkSeries(ctx, req.Name); err != nil {
+		return result, err
+	}
+	result.Series = b.cfg.OdooVersion
+
+	// The manifest runs Odoo's code: a broken helper fails before the dump.
+	manifest, err := b.readManifest(ctx, odoo, req.Name)
+	if err != nil {
+		return result, err
+	}
+
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(req.File)+".odooboat-*")
+	if err != nil {
+		return result, fmt.Errorf("%w: %w", ErrDatabase, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+	z := archive.NewOdooZipWriter(tmp)
+	dump, err := z.Dump()
+	if err != nil {
+		return result, err
+	}
+	stderr := &lastLines{max: 50}
+	run, err := b.containers.ExecContainer(ctx, pg.ID, runtime.ExecRequest{
+		Cmd: []string{"pg_dump", "-U", envspec.PostgresUser, "--no-owner", "-d", req.Name}, User: postgresSystemUser,
+		Stdout: dump, Stderr: stderr})
+	if err != nil {
+		return result, err
+	}
+	if run.ExitCode != 0 {
+		return result, fmt.Errorf("%w: pg_dump exited %d: %s", ErrDatabase, run.ExitCode, stderr.String())
+	}
+	has, err := b.pathExists(ctx, odoo, filestorePath(req.Name))
+	if err != nil {
+		return result, err
+	}
+	if has {
+		if result.Files, err = b.streamFilestore(ctx, odoo, req.Name, z); err != nil {
+			return result, err
+		}
+	}
+	if err := z.Manifest(manifest); err != nil {
+		return result, err
+	}
+	if err := z.Close(); err != nil {
+		return result, err
+	}
+	if err := tmp.Sync(); err != nil {
+		return result, err
+	}
+	if err := tmp.Close(); err != nil {
+		return result, err
+	}
+	if err := os.Rename(tmp.Name(), req.File); err != nil {
+		return result, fmt.Errorf("%w: %w", ErrDatabase, err)
+	}
+	committed = true
+	if info, err := os.Stat(req.File); err == nil {
+		result.Size = info.Size()
+	}
+	return result, nil
+}
+
+// readManifest asks the helper for Odoo's manifest of database name.
+func (b boundEnvironment) readManifest(ctx context.Context, odoo runtime.ContainerInfo, name string) ([]byte, error) {
+	stdout, log, exit, err := b.runHelperSession(ctx, odoo,
+		[]string{"manifest", "--config", path.Join(envspec.RunDir, envspec.ConfFile), "--db", name}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var report manifestReport
+	if json.Unmarshal(bytes.TrimSpace(stdout), &report) != nil || report.Protocol != helperProtocol {
+		return nil, fmt.Errorf("%w: reading the manifest of %q failed: helper exited %d without a report: %s", ErrDatabase, name, exit, log)
+	}
+	if !report.OK || exit != 0 || len(report.Manifest) == 0 {
+		return nil, fmt.Errorf("%w: reading the manifest of %q failed: %s", ErrDatabase, name, strings.Join(report.Problems, "; "))
+	}
+	return json.MarshalIndent(json.RawMessage(report.Manifest), "", "    ")
+}
+
+// streamFilestore writes database name's filestore into z, from a tar
+// produced in the odoo container. An error of the zip side wins over the
+// exit code it causes.
+func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.ContainerInfo, name string, z *archive.OdooZipWriter) (int, error) {
+	pr, pw := io.Pipe()
+	type outcome struct {
+		files int
+		err   error
+	}
+	consumed := make(chan outcome, 1)
+	go func() {
+		files, err := z.AddFilestoreTar(pr)
+		if err == nil {
+			// Drain what tar may still write after its end-of-archive.
+			_, err = io.Copy(io.Discard, pr)
+		}
+		pr.CloseWithError(err)
+		consumed <- outcome{files, err}
+	}()
+	stderr := &lastLines{max: 50}
+	run, err := b.containers.ExecContainer(ctx, odoo.ID, runtime.ExecRequest{
+		Cmd: []string{"tar", "-c", "-C", filestorePath(name), "."}, Stdout: pw, Stderr: stderr})
+	pw.CloseWithError(err)
+	got := <-consumed
+	if err != nil {
+		return got.files, err
+	}
+	if got.err != nil && !errors.Is(got.err, io.ErrClosedPipe) {
+		return got.files, fmt.Errorf("%w: %w", ErrDatabase, got.err)
+	}
+	if run.ExitCode != 0 {
+		return got.files, fmt.Errorf("%w: tar exited %d: %s", ErrDatabase, run.ExitCode, stderr.String())
+	}
+	return got.files, nil
+}
