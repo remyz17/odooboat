@@ -391,6 +391,33 @@ def adapt_database(config_path, name, neutralize, reset):
             "problems": problems}
 
 
+def manifest_function(service_db, modules_db):
+    """Odoo's own backup manifest function: odoo.modules.db._dump_db_manifest
+    on 20.0, odoo.service.db.dump_db_manifest before. Same fields on every
+    series (spike)."""
+    if modules_db is not None and hasattr(modules_db, "_dump_db_manifest"):
+        return modules_db._dump_db_manifest
+    return service_db.dump_db_manifest
+
+
+def database_manifest(config_path, name):
+    """The manifest Odoo's database manager writes for database name."""
+    odoo = _load_odoo(config_path)
+    try:
+        import odoo.modules.db as modules_db
+    except ImportError:
+        modules_db = None
+    service_db = None
+    if modules_db is None or not hasattr(modules_db, "_dump_db_manifest"):
+        import odoo.service.db as service_db
+    fn = manifest_function(service_db, modules_db)
+    try:
+        with odoo.sql_db.db_connect(name).cursor() as cr:
+            return fn(cr)
+    finally:
+        odoo.sql_db.close_all()
+
+
 def read_records(directory):
     """Read the dataset records of directory (ADR 0012 §3): name -> object,
     or None when the file is not a JSON object. Temporary files of a write
@@ -432,9 +459,19 @@ def main(argv=None):
     adapt_parser.add_argument("--db", required=True)
     adapt_parser.add_argument("--neutralize", action="store_true")
     adapt_parser.add_argument("--reset-identity", action="store_true")
+    manifest_parser = commands.add_parser("manifest", help="print Odoo's backup manifest of a dataset")
+    manifest_parser.add_argument("--config", required=True)
+    manifest_parser.add_argument("--db", required=True)
     args = parser.parse_args(argv)
 
-    if args.command == "adapt":
+    if args.command == "manifest":
+        try:
+            report = {"protocol": PROTOCOL, "ok": True, "manifest": database_manifest(args.config, args.db), "problems": []}
+        except Exception as error:  # every failure is reported, never raised
+            report = {"protocol": PROTOCOL, "ok": False, "manifest": None,
+                      "problems": ["manifest raised: %s: %s" % (type(error).__name__, error)]}
+        failed = not report["ok"]
+    elif args.command == "adapt":
         try:
             report = adapt_database(args.config, args.db, args.neutralize, args.reset_identity)
         except Exception as error:  # every failure is reported, never raised
