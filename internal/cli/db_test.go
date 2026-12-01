@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,15 +17,41 @@ import (
 
 // fakeDatasets answers dataset operations with fixed results.
 type fakeDatasets struct {
-	list      app.DatabaseListResult
-	listErr   error
-	lists     []app.DatabaseListRequest
-	drops     []app.DropDatabaseRequest
-	dropped   []string
-	creates   []app.CreateDatabaseRequest
-	createErr error
-	clones    []app.CloneDatabaseRequest
-	cloneErr  error
+	list       app.DatabaseListResult
+	listErr    error
+	lists      []app.DatabaseListRequest
+	drops      []app.DropDatabaseRequest
+	dropped    []string
+	creates    []app.CreateDatabaseRequest
+	createErr  error
+	clones     []app.CloneDatabaseRequest
+	cloneErr   error
+	restores   []app.RestoreDatabaseRequest
+	restoreErr error
+	confirmed  []bool
+}
+
+// RestoreDatabase asks for confirmation when replacing, as the app does
+// for an existing name.
+func (f *fakeDatasets) RestoreDatabase(ctx context.Context, req app.RestoreDatabaseRequest) (app.RestoreDatabaseResult, error) {
+	f.restores = append(f.restores, req)
+	result := app.RestoreDatabaseResult{Environment: "default", Name: req.Name, Series: "18.0", URL: "http://127.0.0.1:5555", Source: "backup.zip",
+		Formats: []string{"odoo-zip"}, Filestore: true, Neutralized: !req.NoNeutralize, Identity: "new", Replaced: req.Replace}
+	if req.Replace {
+		ok := false
+		var err error
+		if req.Confirm != nil {
+			ok, err = req.Confirm(ctx, "Replace database?")
+		}
+		f.confirmed = append(f.confirmed, ok)
+		if err != nil {
+			return result, err
+		}
+		if !ok {
+			return result, fmt.Errorf("%w: not replaced", app.ErrNotConfirmed)
+		}
+	}
+	return result, f.restoreErr
 }
 
 func (f *fakeDatasets) CloneDatabase(_ context.Context, req app.CloneDatabaseRequest) (app.CloneDatabaseResult, error) {
@@ -313,6 +340,57 @@ func TestDBCloneHoldsSecondInterrupt(t *testing.T) {
 		runRoot(context.Background(), NewRootCommand(deps), []string{"db", "clone", "demo", "copy"}, deps)
 		if interrupts.held != 1 || interrupts.released != 1 {
 			t.Errorf("%s: held %d, released %d", name, interrupts.held, interrupts.released)
+		}
+	}
+}
+
+func TestDBRestoreCommand(t *testing.T) {
+	fake := &fakeDatasets{}
+	r := runDatasets(t, fake, nil, "", "db", "restore", "prod", "backup.zip", "--filestore", "fs.tgz", "--no-neutralize", "--keep-identity")
+	if r.code != 0 || len(fake.restores) != 1 {
+		t.Fatalf("db restore: exit %d, stderr %q", r.code, r.stderr)
+	}
+	// Paths are resolved against the working directory.
+	if req := fake.restores[0]; req.Name != "prod" || !filepath.IsAbs(req.File) || filepath.Base(req.File) != "backup.zip" ||
+		!filepath.IsAbs(req.Filestore) || filepath.Base(req.Filestore) != "fs.tgz" ||
+		!req.NoNeutralize || !req.KeepIdentity || req.Replace {
+		t.Fatalf("request = %+v", req)
+	}
+	var got []string
+	for _, l := range strings.Split(strings.TrimRight(r.stdout, "\n"), "\n") {
+		got = append(got, strings.Join(strings.Fields(l), " "))
+	}
+	want := []string{"prod + restored", "from backup.zip (odoo-zip)", "series 18.0", "filestore yes", "neutralized no",
+		"identity new", "replaced no", "open http://127.0.0.1:5555"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("text:\n%s", r.stdout)
+	}
+
+	r = runDatasets(t, &fakeDatasets{}, nil, "", "--output", "json", "db", "restore", "prod", "backup.zip")
+	var decoded map[string]any
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &decoded) != nil || decoded["formats"] == nil {
+		t.Fatalf("json: exit %d, %q", r.code, r.stdout)
+	}
+	if r := runDatasets(t, &fakeDatasets{}, nil, "", "db", "restore", "prod"); r.code != ExitUsage {
+		t.Errorf("one argument: exit %d", r.code)
+	}
+
+	noTTY := &fakeDatasets{}
+	r = runDatasets(t, noTTY, nil, "", "db", "restore", "prod", "backup.zip", "--replace")
+	if r.code != ExitError || !strings.Contains(r.stderr, "--yes") || len(noTTY.confirmed) != 1 || noTTY.confirmed[0] {
+		t.Fatalf("--replace without a terminal: exit %d, stderr %q, confirmed %v", r.code, r.stderr, noTTY.confirmed)
+	}
+	withYes := &fakeDatasets{}
+	if r := runDatasets(t, withYes, nil, "", "db", "restore", "prod", "backup.zip", "--replace", "--yes"); r.code != 0 ||
+		len(withYes.confirmed) != 1 || !withYes.confirmed[0] {
+		t.Fatalf("--replace --yes: exit %d, confirmed %v", r.code, withYes.confirmed)
+	}
+	for err, code := range map[error]int{
+		fmt.Errorf("%w: exists", app.ErrConflict):       ExitConflict,
+		fmt.Errorf("%w: 17.0", app.ErrIncompatibleData): ExitConflict,
+	} {
+		if r := runDatasets(t, &fakeDatasets{restoreErr: err}, nil, "", "db", "restore", "prod", "backup.zip"); r.code != code {
+			t.Errorf("%v: exit %d, want %d", err, r.code, code)
 		}
 	}
 }

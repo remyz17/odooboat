@@ -39,11 +39,13 @@ type RestoreDatabaseRequest struct {
 }
 
 type RestoreDatabaseResult struct {
-	Environment string   `yaml:"environment" json:"environment"`
-	Name        string   `yaml:"name" json:"name"`
-	Series      string   `yaml:"series" json:"series"`
-	URL         string   `yaml:"url,omitempty" json:"url,omitempty"`
-	Formats     []string `yaml:"formats" json:"formats"`
+	Environment string `yaml:"environment" json:"environment"`
+	Name        string `yaml:"name" json:"name"`
+	Series      string `yaml:"series" json:"series"`
+	URL         string `yaml:"url,omitempty" json:"url,omitempty"`
+	// Source names the files restored, by base name, as the record does.
+	Source  string   `yaml:"source" json:"source"`
+	Formats []string `yaml:"formats" json:"formats"`
 	// Filestore is false when the dataset was restored with an empty one.
 	Filestore   bool                       `yaml:"filestore" json:"filestore"`
 	Neutralized bool                       `yaml:"neutralized" json:"neutralized"`
@@ -88,7 +90,7 @@ func (s WorkspaceService) RestoreDatabase(ctx context.Context, req RestoreDataba
 	if err != nil {
 		return result, err
 	}
-	result.Formats = plan.formats
+	result.Formats, result.Source = plan.formats, restoreSource(req)
 	if !o.bound {
 		return result, WithHint(fmt.Errorf("%w: environment %q has never been started", ErrNotRunning, o.cfg.EnvironmentName),
 			"run odooboat up")
@@ -274,11 +276,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, publishScript, map[string]string{"name": req.Name, "owner": envspec.PostgresUser}); err != nil {
 		return keep(err, hidden)
 	}
-	source := filepath.Base(req.File)
-	if req.Filestore != "" {
-		source += " + " + filepath.Base(req.Filestore)
-	}
-	record := datasetRecord{Schema: 1, Origin: recordOrigin{Kind: "restored", Source: source, Time: time.Now().UTC()},
+	record := datasetRecord{Schema: 1, Origin: recordOrigin{Kind: "restored", Source: result.Source, Time: time.Now().UTC()},
 		Odooboat: s.version, Series: series, Formats: plan.formats}
 	if result.Neutralized {
 		record.Neutralized = &recordNeutralized{Time: record.Origin.Time}
@@ -289,6 +287,16 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	}
 	run.finishAs(OutcomeDone)
 	return nil
+}
+
+// restoreSource names the restored files by base name (ADR 0012 §3: no
+// host paths).
+func restoreSource(req RestoreDatabaseRequest) string {
+	source := filepath.Base(req.File)
+	if req.Filestore != "" {
+		source += " + " + filepath.Base(req.Filestore)
+	}
+	return source
 }
 
 // restoreName picks an ob-restore- name not in dbs.
