@@ -79,15 +79,24 @@ type UpImage struct {
 }
 
 type UpResult struct {
-	WorkspaceID   string                     `yaml:"workspaceId" json:"workspaceId"`
-	EnvironmentID string                     `yaml:"environmentId" json:"environmentId"`
-	Environment   string                     `yaml:"environment" json:"environment"`
-	URL           string                     `yaml:"url" json:"url"`
-	Odoo          UpImage                    `yaml:"odooImage" json:"odooImage"`
-	Postgres      UpImage                    `yaml:"postgresImage" json:"postgresImage"`
-	Resources     []ResourceReport           `yaml:"resources" json:"resources"`
-	Warnings      []string                   `yaml:"warnings" json:"warnings"`
-	Preferences   config.ResolvedPreferences `yaml:"-" json:"-"`
+	WorkspaceID   string           `yaml:"workspaceId" json:"workspaceId"`
+	EnvironmentID string           `yaml:"environmentId" json:"environmentId"`
+	Environment   string           `yaml:"environment" json:"environment"`
+	URL           string           `yaml:"url" json:"url"`
+	Odoo          UpImage          `yaml:"odooImage" json:"odooImage"`
+	Postgres      UpImage          `yaml:"postgresImage" json:"postgresImage"`
+	Resources     []ResourceReport `yaml:"resources" json:"resources"`
+	Warnings      []string         `yaml:"warnings" json:"warnings"`
+	// Database is the configured database when database.create is set.
+	Database    *UpDatabase                `yaml:"database,omitempty" json:"database,omitempty"`
+	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
+}
+
+// UpDatabase reports what up did with database.name under database.create.
+type UpDatabase struct {
+	Name   string `yaml:"name" json:"name"`
+	Action Action `yaml:"action" json:"action"`
+	Series string `yaml:"series,omitempty" json:"series,omitempty"`
 }
 
 // lifecycleInputs are resolved from configuration before binding or locking,
@@ -158,6 +167,9 @@ func (s WorkspaceService) Up(ctx context.Context, req UpRequest) (UpResult, erro
 		return UpResult{}, err
 	}
 	if _, err := resolveLifecycle(resolved.Config); err != nil {
+		return UpResult{}, err
+	}
+	if _, err := datasetCreateOptions(resolved.Config); err != nil {
 		return UpResult{}, err
 	}
 	var result UpResult
@@ -267,7 +279,68 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 			result.URL = "http://" + envspec.HostAddress + ":" + strconv.Itoa(p.HostPort)
 		}
 	}
-	return result, nil
+	create, err := datasetCreateOptions(cfg)
+	if err != nil || create == nil {
+		return result, err
+	}
+	result.Database, err = s.ensureConfiguredDataset(ctx, env, *create, t)
+	return result, err
+}
+
+// datasetCreateOptions turns database.create into creation options, nil
+// when it is not set; its password is read here, so an unset variable
+// fails before anything changes.
+func datasetCreateOptions(cfg config.ResolvedConfig) (*DatasetCreateOptions, error) {
+	c := cfg.Database.Create
+	if c == nil {
+		return nil, nil
+	}
+	password, _, err := c.Password.Resolve(os.LookupEnv)
+	if err != nil {
+		return nil, fmt.Errorf("database.create.password: %w", err)
+	}
+	opts := DatasetCreateOptions{Modules: c.Modules, Demo: c.Demo, Language: c.Language, Country: c.Country,
+		Login: c.Login, Password: password}.withDefaults()
+	return &opts, nil
+}
+
+// ensureConfiguredDataset creates database.name once, after readiness; an
+// existing database is never recreated or changed (ADR 0012 §5).
+func (s WorkspaceService) ensureConfiguredDataset(ctx context.Context, env LockedEnvironment, opts DatasetCreateOptions, t *tracker) (*UpDatabase, error) {
+	name := env.Config.Database.Name
+	b, err := boundFromLocked(env)
+	if err != nil {
+		return nil, err
+	}
+	pg, err := b.running(ctx, runtime.RolePostgres)
+	if err != nil {
+		return nil, err
+	}
+	odoo, err := b.running(ctx, runtime.RoleOdoo)
+	if err != nil {
+		return nil, err
+	}
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return nil, err
+	}
+	if i := slices.IndexFunc(dbs, func(d databaseInfo) bool { return d.Name == name }); i >= 0 {
+		switch datasetState(dbs[i]) {
+		case DatasetReady:
+			return &UpDatabase{Name: name, Action: ActionKept}, nil
+		case DatasetPreparing:
+			return nil, WithHint(fmt.Errorf("%w: database %q is in preparation, probably from an interrupted creation",
+				ErrConflict, name), "odooboat db drop "+name)
+		default:
+			return nil, WithHint(fmt.Errorf("%w: database %q is closed to connections", ErrConflict, name),
+				"odooboat db drop "+name)
+		}
+	}
+	series, err := s.createDataset(ctx, b, pg, odoo, name, opts, nil, t)
+	if err != nil {
+		return nil, err
+	}
+	return &UpDatabase{Name: name, Action: ActionCreated, Series: series}, nil
 }
 
 func needsBindMounts(cfg config.ResolvedConfig) bool {

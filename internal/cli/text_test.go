@@ -172,6 +172,11 @@ func TestUpText(t *testing.T) {
 	for name, result := range map[string]app.UpResult{
 		"up_created": upResult(app.ActionCreated, false, true, []string{masterPasswordWarning}),
 		"up_kept":    upResult(app.ActionKept, true, false, nil),
+		"up_database": func() app.UpResult {
+			r := upResult(app.ActionCreated, false, false, nil)
+			r.Database = &app.UpDatabase{Name: "demo", Action: app.ActionCreated, Series: "18.0"}
+			return r
+		}(),
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := renderText(t, upText(result), unicodeCaps)

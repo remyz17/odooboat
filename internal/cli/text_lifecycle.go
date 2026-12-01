@@ -149,7 +149,12 @@ func (u upText) RenderText(p *ui.Printer) error {
 		{"odoo image", built, p.Ref(u.Odoo.Image)},
 		{"postgres image", pulled, p.Ref(u.Postgres.Image)},
 	}
-	p.Rows(append(rows, resourceRows(p, u.Resources, actionWord)...)...)
+	rows = append(rows, resourceRows(p, u.Resources, actionWord)...)
+	if d := u.Database; d != nil {
+		text, tone := actionWord(app.ResourceReport{Action: d.Action})
+		rows = append(rows, []string{"database", p.Styled(text, tone), d.Name})
+	}
+	p.Rows(rows...)
 	p.Warnings(u.Warnings)
 	return p.Err()
 }
