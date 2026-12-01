@@ -403,5 +403,36 @@ class ParamSetter(unittest.TestCase):
         self.assertIs(helper.param_setter(model), model.set_param)
 
 
+class ManifestFunction(unittest.TestCase):
+    def test_modules_db_on_20(self):
+        modules = mock.Mock(spec=["_dump_db_manifest"])
+        service = mock.Mock(spec=["dump_db_manifest"])
+        self.assertIs(helper.manifest_function(service, modules), modules._dump_db_manifest)
+
+    def test_service_db_before(self):
+        modules = mock.Mock(spec=["create"])
+        service = mock.Mock(spec=["dump_db_manifest"])
+        self.assertIs(helper.manifest_function(service, modules), service.dump_db_manifest)
+        self.assertIs(helper.manifest_function(service, None), service.dump_db_manifest)
+
+
+class ManifestMain(unittest.TestCase):
+    def run_main(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            code = helper.main(["manifest", "--config", "/c", "--db", "demo"])
+        return code, json.loads(out.getvalue())
+
+    def test_ok(self):
+        with mock.patch.object(helper, "database_manifest", return_value={"odoo_dump": "1"}) as fn:
+            self.assertEqual(self.run_main(), (0, {"protocol": 1, "ok": True, "manifest": {"odoo_dump": "1"}, "problems": []}))
+        fn.assert_called_once_with("/c", "demo")
+
+    def test_exception(self):
+        with mock.patch.object(helper, "database_manifest", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.run_main(), (1, {"protocol": 1, "ok": False, "manifest": None,
+                                                   "problems": ["manifest raised: RuntimeError: boom"]}))
+
+
 if __name__ == "__main__":
     unittest.main()
