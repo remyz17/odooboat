@@ -268,3 +268,46 @@ func TestCloneDatabaseReopensOnCancelDuringWait(t *testing.T) {
 		t.Errorf("source open %v, copy %v", fake.dbs["demo"].allowConnections, fake.dbs["copy"])
 	}
 }
+
+// Ctrl-C while TEMPLATE runs: the statement completes in the server, so
+// the copy exists hidden; the source must still be reopened.
+func TestCloneDatabaseCancelDuringTemplate(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(cloneSource())
+	ctx, cancel := context.WithCancel(context.Background())
+	fake.onScript = func(script string) {
+		if strings.Contains(script, "TEMPLATE") {
+			cancel()
+		}
+	}
+	_, err := f.clone(ctx, "demo", "copy", false)
+	if !errors.Is(err, context.Canceled) || Hint(err) != "run odooboat db drop copy to remove it" {
+		t.Fatalf("err = %v (hint %q)", err, Hint(err))
+	}
+	if !fake.dbs["demo"].allowConnections {
+		t.Error("source left closed")
+	}
+	if d := fake.dbs["copy"]; d == nil || d.owner != envspec.StagingRole {
+		t.Errorf("copy = %+v", d)
+	}
+}
+
+// Ctrl-C while the quiesce runs: the reopen must come after it.
+func TestCloneDatabaseCancelDuringQuiesce(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(cloneSource())
+	ctx, cancel := context.WithCancel(context.Background())
+	fake.onScript = func(script string) {
+		if strings.Contains(script, "ALLOW_CONNECTIONS false") {
+			cancel()
+		}
+	}
+	if _, err := f.clone(ctx, "demo", "copy", false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	if !fake.dbs["demo"].allowConnections || fake.dbs["copy"] != nil {
+		t.Errorf("source open %v, copy %v", fake.dbs["demo"].allowConnections, fake.dbs["copy"])
+	}
+}

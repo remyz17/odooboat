@@ -24,6 +24,9 @@ const OperationDBClone Operation = "db clone"
 var (
 	sessionPoll = 100 * time.Millisecond
 	sessionWait = 10 * time.Second
+	// reopenTimeout bounds the reopening of the source, which runs even
+	// after ctx is cancelled.
+	reopenTimeout = 30 * time.Second
 )
 
 type CloneDatabaseRequest struct {
@@ -141,7 +144,9 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 	var reopenErr error
 	reopen := func() error {
 		once.Do(func() {
-			_, reopenErr = b.runSQL(context.WithoutCancel(ctx), pg, maintenanceDatabase, reopenScript, map[string]string{"name": source})
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reopenTimeout)
+			defer cancel()
+			_, reopenErr = b.runSQL(rctx, pg, maintenanceDatabase, reopenScript, map[string]string{"name": source})
 		})
 		return reopenErr
 	}
@@ -164,24 +169,38 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 		return "", false, cause
 	}
 
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, quiesceScript, map[string]string{"name": source}); err != nil {
+	// A cancelled ctx stops waiting for a remote command, not the command
+	// (ExecContainer): the statements that change data while the source is
+	// closed run to their end, and ctx is checked after each, so the reopen
+	// never races them and a finished TEMPLATE is always known.
+	detached := context.WithoutCancel(ctx)
+	if _, err := b.runSQL(detached, pg, maintenanceDatabase, quiesceScript, map[string]string{"name": source}); err != nil {
 		return fail(err)
+	}
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
 	}
 	if err := b.waitNoSessions(ctx, pg, source); err != nil {
 		return fail(err)
 	}
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, templateScript,
+	if _, err := b.runSQL(detached, pg, maintenanceDatabase, templateScript,
 		map[string]string{"source": source, "target": target, "role": envspec.StagingRole}); err != nil {
 		return fail(err)
 	}
 	created = true
+	if ctx.Err() != nil {
+		return fail(ctx.Err())
+	}
 	hasFilestore, err := b.pathExists(ctx, odoo, filestorePath(source))
 	if err != nil {
 		return fail(err)
 	}
 	if hasFilestore {
-		if err := b.copyPath(ctx, odoo, filestorePath(source), filestorePath(target)); err != nil {
+		if err := b.copyPath(detached, odoo, filestorePath(source), filestorePath(target)); err != nil {
 			return fail(err)
+		}
+		if ctx.Err() != nil {
+			return fail(ctx.Err())
 		}
 	}
 	if err := reopen(); err != nil {

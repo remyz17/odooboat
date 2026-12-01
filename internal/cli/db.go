@@ -124,6 +124,10 @@ func newDBCloneCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 			"the copy in preparation, for odooboat db drop TARGET.",
 		Args: exactArgs(2, "the source and target database names"),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// A second interrupt would exit before the source is reopened.
+			if deps.Interrupts != nil {
+				defer deps.Interrupts.Hold()()
+			}
 			result, err := deps.datasets().CloneDatabase(cmd.Context(), app.CloneDatabaseRequest{
 				Selector: global.selector(cmd, deps), Source: args[0], Target: args[1], Neutralize: neutralize,
 				Wait: lockWait, Reporter: global.reporter(),

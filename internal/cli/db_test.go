@@ -303,3 +303,16 @@ func TestDBCloneCommand(t *testing.T) {
 		}
 	}
 }
+
+// A second interrupt must not exit before the clone reopens its source.
+func TestDBCloneHoldsSecondInterrupt(t *testing.T) {
+	for name, fake := range map[string]*fakeDatasets{"success": {}, "failure": {cloneErr: app.ErrDatabase}} {
+		interrupts := &fakeInterrupts{}
+		deps := Dependencies{Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard, WorkingDir: t.TempDir(),
+			Datasets: fake, Interrupts: interrupts}
+		runRoot(context.Background(), NewRootCommand(deps), []string{"db", "clone", "demo", "copy"}, deps)
+		if interrupts.held != 1 || interrupts.released != 1 {
+			t.Errorf("%s: held %d, released %d", name, interrupts.held, interrupts.released)
+		}
+	}
+}
