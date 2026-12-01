@@ -23,6 +23,14 @@ type fakeDatasets struct {
 	dropped   []string
 	creates   []app.CreateDatabaseRequest
 	createErr error
+	clones    []app.CloneDatabaseRequest
+	cloneErr  error
+}
+
+func (f *fakeDatasets) CloneDatabase(_ context.Context, req app.CloneDatabaseRequest) (app.CloneDatabaseResult, error) {
+	f.clones = append(f.clones, req)
+	return app.CloneDatabaseResult{Environment: "default", Source: req.Source, Target: req.Target, Series: "18.0",
+		URL: "http://127.0.0.1:5555", Neutralized: req.Neutralize}, f.cloneErr
 }
 
 func (f *fakeDatasets) CreateDatabase(_ context.Context, req app.CreateDatabaseRequest) (app.CreateDatabaseResult, error) {
@@ -255,5 +263,43 @@ func TestDBListWarnings(t *testing.T) {
 	r := runDatasets(t, &fakeDatasets{list: listed}, nil, "", "db", "list")
 	if r.code != 0 || !strings.Contains(r.stdout+r.stderr, "dataset records could not be read; provenance is unknown") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestDBCloneCommand(t *testing.T) {
+	fake := &fakeDatasets{}
+	r := runDatasets(t, fake, nil, "", "db", "clone", "demo", "copy", "--neutralize")
+	if r.code != 0 || len(fake.clones) != 1 {
+		t.Fatalf("db clone: exit %d, stderr %q", r.code, r.stderr)
+	}
+	if req := fake.clones[0]; req.Source != "demo" || req.Target != "copy" || !req.Neutralize {
+		t.Fatalf("request = %+v", req)
+	}
+	var got []string
+	for _, l := range strings.Split(strings.TrimRight(r.stdout, "\n"), "\n") {
+		got = append(got, strings.Join(strings.Fields(l), " "))
+	}
+	want := []string{"copy + cloned", "from demo", "series 18.0", "neutralized yes", "open http://127.0.0.1:5555"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("text:\n%s", r.stdout)
+	}
+
+	r = runDatasets(t, &fakeDatasets{}, nil, "", "--output", "json", "db", "clone", "demo", "copy")
+	var decoded map[string]any
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &decoded) != nil || decoded["source"] != "demo" || decoded["target"] != "copy" {
+		t.Fatalf("json: exit %d, %q", r.code, r.stdout)
+	}
+	for _, args := range [][]string{{"db", "clone", "demo"}, {"db", "clone", "a", "b", "c"}} {
+		if r := runDatasets(t, &fakeDatasets{}, nil, "", args...); r.code != ExitUsage {
+			t.Errorf("%v: exit %d", args, r.code)
+		}
+	}
+	for err, code := range map[error]int{
+		fmt.Errorf("%w: exists", app.ErrConflict):       ExitConflict,
+		fmt.Errorf("%w: 17.0", app.ErrIncompatibleData): ExitConflict,
+	} {
+		if r := runDatasets(t, &fakeDatasets{cloneErr: err}, nil, "", "db", "clone", "demo", "copy"); r.code != code {
+			t.Errorf("%v: exit %d, want %d", err, r.code, code)
+		}
 	}
 }

@@ -235,6 +235,12 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 	chosen, _ := defaultDatabase(b.cfg.Database.Name, dbs)
 	for _, d := range dbs {
 		info := DatasetInfo{Name: d.Name, State: datasetState(d), Default: d.Name == chosen}
+		if info.State == DatasetClosed {
+			// Only a clone killed with SIGKILL, or a crashed host, leaves one.
+			result.Warnings = append(result.Warnings, fmt.Sprintf(
+				`database %q is closed to connections; reopen it with: odooboat psql -d postgres -- -c 'ALTER DATABASE "%s" ALLOW_CONNECTIONS true'`,
+				d.Name, d.Name))
+		}
 		if r, ok := records[d.Name]; ok && r.Origin.Kind != "" {
 			info.Origin = &DatasetOrigin{Kind: r.Origin.Kind, Time: r.Origin.Time}
 		}
