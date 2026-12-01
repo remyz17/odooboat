@@ -186,6 +186,22 @@ def module_problems(requested, states):
             for m in requested if m != "base" and states.get(m) != "installed"]
 
 
+def install_command(python, config_path, name, modules, odoo_args):
+    """The odoo-bin command that completes a created database, or None.
+
+    base is never passed to -i: base is installed by creation, and on
+    16.0 to 18.0, whose command line loads demo data by default, -i base
+    would load base's demo data into a database created without it.
+    """
+    extra = [m for m in modules if m != "base"]
+    if not extra and not odoo_args:
+        return None
+    cmd = [python, os.path.join(COMMUNITY, "odoo-bin"), "-c", config_path, "-d", name]
+    if extra:
+        cmd += ["-i", ",".join(extra)]
+    return cmd + ["--stop-after-init", "--no-http"] + list(odoo_args)
+
+
 def _tail(text, lines=50):
     return "\n".join(text.splitlines()[-lines:])
 
@@ -243,20 +259,20 @@ def create_database(req, config_path, staging_role):
     report = {"protocol": PROTOCOL, "ok": False, "series": series_of(current["base"][2]), "problems": []}
     problems = report["problems"]
     problems.extend(creation_problems(req, current))
-    extra = [m for m in req["modules"] if m != "base"]
-    if not problems and (extra or req["odoo_args"]):
+    cmd = install_command(sys.executable, config_path, name, req["modules"], req["odoo_args"])
+    if not problems and cmd:
         # A separate process, as an operator would run it; the registry of
         # this one is not reused.
         odoo.sql_db.close_db(name)
         odoo.modules.registry.Registry.delete(name)
-        install = subprocess.run(
-            [sys.executable, os.path.join(COMMUNITY, "odoo-bin"), "-c", config_path, "-d", name,
-             "-i", ",".join(req["modules"]), "--stop-after-init", "--no-http"] + list(req["odoo_args"]),
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        install = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if install.returncode != 0:
             sys.stderr.write(_tail(install.stderr) + "\n")
             problems.append("module installation exited %d" % install.returncode)
-        _, states = read_state()
+        # The installation must not have changed what creation set, demo
+        # data first.
+        current, states = read_state()
+        problems.extend(creation_problems(req, current))
         problems.extend(module_problems(req["modules"], states))
     odoo.sql_db.close_all()
     report["ok"] = not problems

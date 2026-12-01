@@ -274,3 +274,20 @@ class ReadRecords(unittest.TestCase):
         with mock.patch.object(helper, "read_records", return_value={"demo": None}), mock.patch("sys.stdout", out):
             code = helper.main(["records", "--dir", "/d"])
         self.assertEqual((code, json.loads(out.getvalue())), (0, {"protocol": 1, "records": {"demo": None}}))
+
+
+class InstallCommand(unittest.TestCase):
+    def test_base_is_never_reinstalled(self):
+        # -i base on 16.0-18.0, whose command line loads demo data by
+        # default, loads base's demo data into a database created without.
+        cmd = helper.install_command("/py", "/c.conf", "demo", ["base", "product", "crm"], [])
+        self.assertEqual(cmd, ["/py", helper.COMMUNITY + "/odoo-bin", "-c", "/c.conf", "-d", "demo",
+                               "-i", "product,crm", "--stop-after-init", "--no-http"])
+
+    def test_odoo_args_without_modules(self):
+        cmd = helper.install_command("/py", "/c.conf", "demo", ["base"], ["--log-level=debug"])
+        self.assertNotIn("-i", cmd)
+        self.assertEqual(cmd[-1], "--log-level=debug")
+
+    def test_nothing_to_do(self):
+        self.assertIsNone(helper.install_command("/py", "/c.conf", "demo", ["base"], []))
