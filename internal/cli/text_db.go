@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"strings"
+
 	"github.com/remyz17/odooboat/internal/app"
 	"github.com/remyz17/odooboat/internal/cli/ui"
 )
@@ -47,6 +49,26 @@ func (d dbDropText) RenderText(p *ui.Printer) error {
 	rows := make([][]string, 0, len(d.Removed))
 	for _, kind := range d.Removed {
 		rows = append(rows, []string{string(kind), p.Styled(string(app.ActionRemoved), ui.ToneDone)})
+	}
+	p.Rows(rows...)
+	return p.Err()
+}
+
+type dbCreateText app.CreateDatabaseResult
+
+func (d dbCreateText) RenderText(p *ui.Printer) error {
+	p.Headline(d.Name, "created", ui.ToneDone)
+	demo := "off"
+	if d.Demo {
+		demo = "on"
+	}
+	rows := [][]string{{"series", d.Series}, {"modules", strings.Join(d.Modules, ", ")}, {"demo", demo}, {"language", d.Language}}
+	if d.Country != "" {
+		rows = append(rows, []string{"country", d.Country})
+	}
+	rows = append(rows, []string{"login", d.Login})
+	if d.URL != "" {
+		rows = append(rows, []string{"open", d.URL})
 	}
 	p.Rows(rows...)
 	return p.Err()

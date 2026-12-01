@@ -16,11 +16,20 @@ import (
 
 // fakeDatasets answers dataset operations with fixed results.
 type fakeDatasets struct {
-	list    app.DatabaseListResult
-	listErr error
-	lists   []app.DatabaseListRequest
-	drops   []app.DropDatabaseRequest
-	dropped []string
+	list      app.DatabaseListResult
+	listErr   error
+	lists     []app.DatabaseListRequest
+	drops     []app.DropDatabaseRequest
+	dropped   []string
+	creates   []app.CreateDatabaseRequest
+	createErr error
+}
+
+func (f *fakeDatasets) CreateDatabase(_ context.Context, req app.CreateDatabaseRequest) (app.CreateDatabaseResult, error) {
+	f.creates = append(f.creates, req)
+	modules := append([]string{"base"}, req.Options.Modules...)
+	return app.CreateDatabaseResult{Environment: "default", Name: req.Name, Series: "18.0", URL: "http://127.0.0.1:5555",
+		Modules: modules, Demo: req.Options.Demo, Language: "en_US", Country: req.Options.Country, Login: "admin"}, f.createErr
 }
 
 func (f *fakeDatasets) ListDatabases(_ context.Context, req app.DatabaseListRequest) (app.DatabaseListResult, error) {
@@ -187,5 +196,55 @@ func TestDBDropCommand(t *testing.T) {
 	r = runDatasets(t, fake, nil, "", "db", "drop")
 	if r.code != ExitUsage {
 		t.Fatalf("without a name: exit %d", r.code)
+	}
+}
+
+func TestDBCreateCommand(t *testing.T) {
+	fake := &fakeDatasets{}
+	r := runDatasets(t, fake, nil, "", "db", "create", "demo", "-i", "sale,stock", "-i", "crm", "--demo", "--country", "BE",
+		"--password", "hunter2", "--", "--log-level=debug")
+	if r.code != 0 || len(fake.creates) != 1 {
+		t.Fatalf("db create: exit %d, stderr %q", r.code, r.stderr)
+	}
+	req := fake.creates[0]
+	if req.Name != "demo" || strings.Join(req.Options.Modules, " ") != "sale stock crm" || !req.Options.Demo ||
+		req.Options.Country != "BE" || req.Options.Password != "hunter2" || strings.Join(req.OdooArgs, " ") != "--log-level=debug" {
+		t.Fatalf("request = %+v", req)
+	}
+	want := []string{"demo + created", "series 18.0", "modules base, sale, stock, crm", "demo on", "language en_US",
+		"country BE", "login admin", "open http://127.0.0.1:5555"}
+	lines := strings.Split(strings.TrimRight(r.stdout, "\n"), "\n")
+	var got []string
+	for _, l := range lines {
+		got = append(got, strings.Join(strings.Fields(l), " "))
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("text:\n%s", r.stdout)
+	}
+	if strings.Contains(r.stdout+r.stderr, "hunter2") {
+		t.Fatal("output shows the password")
+	}
+
+	r = runDatasets(t, &fakeDatasets{}, nil, "", "--output", "json", "db", "create", "demo", "--password", "hunter2")
+	if r.code != 0 || strings.Contains(r.stdout, "password") || strings.Contains(r.stdout, "hunter2") {
+		t.Fatalf("json: exit %d, %q", r.code, r.stdout)
+	}
+	var decoded map[string]any
+	if json.Unmarshal([]byte(r.stdout), &decoded) != nil || decoded["name"] != "demo" || decoded["series"] != "18.0" {
+		t.Fatalf("json = %q", r.stdout)
+	}
+
+	for _, args := range [][]string{{"db", "create"}, {"db", "create", "a", "b"}} {
+		if r := runDatasets(t, &fakeDatasets{}, nil, "", args...); r.code != ExitUsage {
+			t.Errorf("%v: exit %d, want %d", args, r.code, ExitUsage)
+		}
+	}
+	for err, code := range map[error]int{
+		fmt.Errorf("%w: database \"demo\" already exists", app.ErrConflict): ExitConflict,
+		fmt.Errorf("%w: creation failed", app.ErrDatabase):                  ExitError,
+	} {
+		if r := runDatasets(t, &fakeDatasets{createErr: err}, nil, "", "db", "create", "demo"); r.code != code {
+			t.Errorf("%v: exit %d, want %d", err, r.code, code)
+		}
 	}
 }

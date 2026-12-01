@@ -133,6 +133,7 @@ func (d Dependencies) access() AccessService {
 type DatasetService interface {
 	ListDatabases(ctx context.Context, req app.DatabaseListRequest) (app.DatabaseListResult, error)
 	DropDatabase(ctx context.Context, req app.DropDatabaseRequest) (app.DropDatabaseResult, error)
+	CreateDatabase(ctx context.Context, req app.CreateDatabaseRequest) (app.CreateDatabaseResult, error)
 }
 
 func (d Dependencies) datasets() DatasetService {

@@ -14,7 +14,7 @@ func newDBCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		Args:  noSubcommand,
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
-	cmd.AddCommand(newDBListCommand(deps, global), newDBDropCommand(deps, global))
+	cmd.AddCommand(newDBListCommand(deps, global), newDBCreateCommand(deps, global), newDBDropCommand(deps, global))
 	return cmd
 }
 
@@ -59,6 +59,53 @@ func newDBDropCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&yes, "yes", false, "drop without asking for confirmation")
+	addOverrideFlags(cmd)
+	return cmd
+}
+
+func newDBCreateCommand(deps Dependencies, global *globalFlags) *cobra.Command {
+	var opts app.DatasetCreateOptions
+	cmd := &cobra.Command{
+		Use:   "create NAME [-- ODOO_ARGS...]",
+		Short: "Create a database in the running environment, with the same options on every series",
+		Long: "Create a database with base installed, no demo data, language en_US, and login\n" +
+			"and password admin, unless options say otherwise. The database stays hidden from\n" +
+			"Odoo until it is verified. A creation that fails is removed; one that is\n" +
+			"interrupted is left in preparation, for odooboat db drop NAME.\n\n" +
+			"ODOO_ARGS after -- reach the module installation as is, with no guarantee\n" +
+			"across series.",
+		Args: func(cmd *cobra.Command, args []string) error {
+			names := args
+			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
+				names = args[:dash]
+			}
+			if len(names) != 1 {
+				return usageErrorf(cmd, "expected %s", "the name of the database to create")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var odooArgs []string
+			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
+				odooArgs = args[dash:]
+			}
+			result, err := deps.datasets().CreateDatabase(cmd.Context(), app.CreateDatabaseRequest{
+				Selector: global.selector(cmd, deps), Name: args[0], Options: opts, OdooArgs: odooArgs,
+				Wait: lockWait, Reporter: global.reporter(),
+			})
+			if err != nil {
+				return err
+			}
+			return global.print(deps, result, dbCreateText(result), nil)
+		},
+	}
+	flags := cmd.Flags()
+	flags.StringSliceVarP(&opts.Modules, "modules", "i", nil, "modules to install besides base, comma-separated or repeated")
+	flags.BoolVar(&opts.Demo, "demo", false, "load demo data")
+	flags.StringVar(&opts.Language, "language", "", "language of the database and its admin (default en_US)")
+	flags.StringVar(&opts.Country, "country", "", "two-letter country of the main company")
+	flags.StringVar(&opts.Login, "login", "", "login of the admin user (default admin)")
+	flags.StringVar(&opts.Password, "password", "", "password of the admin user (default admin)")
 	addOverrideFlags(cmd)
 	return cmd
 }
