@@ -166,6 +166,10 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 			return "mv: injected failure\n", 1
 		}
 		src, dst := path.Base(req.Cmd[len(req.Cmd)-2]), path.Base(req.Cmd[len(req.Cmd)-1])
+		if p.filestores[dst] {
+			// mv -T onto a non-empty directory.
+			return "mv: cannot overwrite '" + dst + "': Directory not empty\n", 1
+		}
 		if p.filestores[src] {
 			delete(p.filestores, src)
 			p.filestores[dst] = true

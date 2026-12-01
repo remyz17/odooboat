@@ -188,3 +188,81 @@ func TestWriteOdooZipFilestoreTar(t *testing.T) {
 		t.Fatalf("check err = %v", err)
 	}
 }
+
+func TestSymlinkedFilestoreRoot(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "real", "aa", "x"), []byte("x"))
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "real"), link); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	n, err := WriteFilestoreTar(&out, Dir, link)
+	if err != nil || n != 1 {
+		t.Fatalf("n = %d, err = %v", n, err)
+	}
+}
+
+func TestJunkIsSkipped(t *testing.T) {
+	dir := t.TempDir()
+	// A Finder-made zip: the wrapper, then macOS metadata beside it.
+	z := filepath.Join(dir, "fs.zip")
+	writeZip(t, z, map[string]string{"myfs/aa/x": "1", "__MACOSX/myfs/aa/._x": "junk", "myfs/.DS_Store": "junk"},
+		"myfs/aa/x", "__MACOSX/myfs/aa/._x", "myfs/.DS_Store")
+	d := filepath.Join(dir, "fsdir")
+	writeFile(t, filepath.Join(d, "mydb", "aa", "x"), []byte("1"))
+	writeFile(t, filepath.Join(d, ".DS_Store"), []byte("junk"))
+	for format, path := range map[Format]string{Zip: z, Dir: d} {
+		var out bytes.Buffer
+		n, err := WriteFilestoreTar(&out, format, path)
+		if err != nil || n != 1 {
+			t.Fatalf("%s: n = %d, err = %v", format, n, err)
+		}
+		names, files := readTar(t, out.Bytes())
+		if files["aa/x"] != "1" {
+			t.Errorf("%s: names %v", format, names)
+		}
+		for _, name := range names {
+			if strings.Contains(name, "DS_Store") || strings.Contains(name, "MACOSX") {
+				t.Errorf("%s: junk kept: %q", format, name)
+			}
+		}
+	}
+}
+
+func TestNotAnOdooFilestore(t *testing.T) {
+	// A doubled wrapper leaves a non-shard top level after stripping one.
+	z := filepath.Join(t.TempDir(), "fs.zip")
+	writeZip(t, z, map[string]string{"filestore/mydb/aa/x": "1", "filestore/mydb/bb/y": "2"})
+	if err := CheckFilestore(Zip, z); !errors.Is(err, ErrNotFilestore) || !strings.Contains(err.Error(), "mydb") {
+		t.Fatalf("check: %v", err)
+	}
+	if _, err := WriteFilestoreTar(io.Discard, Zip, z); !errors.Is(err, ErrNotFilestore) {
+		t.Fatalf("write: %v", err)
+	}
+	// Odoo's own checklist directory is allowed beside the shards.
+	ok := filepath.Join(t.TempDir(), "ok.zip")
+	writeZip(t, ok, map[string]string{"aa/x": "1", "checklist/aa/x": ""})
+	if err := CheckFilestore(Zip, ok); err != nil {
+		t.Fatalf("checklist: %v", err)
+	}
+}
+
+// tar -czf - -C filestore/demo . names entries ./, ./aa/, ./aa/x.
+func TestDotSlashTar(t *testing.T) {
+	var buf bytes.Buffer
+	w := tar.NewWriter(&buf)
+	w.WriteHeader(&tar.Header{Name: "./", Typeflag: tar.TypeDir, Mode: 0o755})
+	w.WriteHeader(&tar.Header{Name: "./aa/", Typeflag: tar.TypeDir, Mode: 0o755})
+	w.WriteHeader(&tar.Header{Name: "./aa/x", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1})
+	w.Write([]byte("1"))
+	w.Close()
+	path := writeFile(t, filepath.Join(t.TempDir(), "fs.tgz"), gzipBytes(t, buf.Bytes()))
+	if err := CheckFilestore(TarGz, path); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if n, err := WriteFilestoreTar(&out, TarGz, path); err != nil || n != 1 {
+		t.Fatalf("n = %d, err = %v", n, err)
+	}
+}
