@@ -6,7 +6,9 @@
 import io
 import json
 import os
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import types
@@ -291,3 +293,49 @@ class InstallCommand(unittest.TestCase):
 
     def test_nothing_to_do(self):
         self.assertIsNone(helper.install_command("/py", "/c.conf", "demo", ["base"], []))
+
+
+class HiddenFlag(unittest.TestCase):
+    def test_reports_whether_it_fired(self):
+        module = types.SimpleNamespace(_create_empty_database=lambda name: None)
+        state = helper.hide_on_create(module, lambda name: None)
+        self.assertFalse(state["hidden"])
+        module._create_empty_database("x")
+        self.assertTrue(state["hidden"])
+
+    def test_problem_when_not_hidden(self):
+        self.assertEqual(helper.hidden_problems({"hidden": False}), ["database was not hidden during creation"])
+        self.assertEqual(helper.hidden_problems({"hidden": True}), [])
+
+
+class RunInstall(unittest.TestCase):
+    def test_terminate_stops_the_child(self):
+        handlers = {}
+        child = mock.Mock()
+        calls = []
+
+        def wait(timeout=None):
+            # The first wait is interrupted by SIGTERM; the child then stops.
+            calls.append(timeout)
+            if len(calls) == 1:
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return -15
+
+        child.wait.side_effect = wait
+
+        with self.assertRaises(SystemExit) as raised:
+            helper.run_install(["odoo-bin"], popen=lambda cmd, **kw: child,
+                               set_handler=lambda sig, h: handlers.__setitem__(sig, h))
+        self.assertEqual(raised.exception.code, 143)
+        child.terminate.assert_called_once_with()
+
+    def test_child_inherits_stderr(self):
+        seen = {}
+
+        def popen(cmd, **kw):
+            seen.update(kw)
+            return mock.Mock(**{"wait.return_value": 0})
+
+        self.assertEqual(helper.run_install(["odoo-bin"], popen=popen, set_handler=lambda sig, h: None), 0)
+        self.assertNotIn("stderr", seen)
+        self.assertEqual(seen.get("stdout"), subprocess.DEVNULL)
