@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/remyz17/odooboat/internal/app"
@@ -122,4 +123,13 @@ func (d dbRestoreText) RenderText(p *ui.Printer) error {
 
 func (d dbRestoreText) fromText() string {
 	return d.Source + " (" + strings.Join(d.Formats, ", ") + ")"
+}
+
+type dbExportText app.ExportDatabaseResult
+
+func (d dbExportText) RenderText(p *ui.Printer) error {
+	p.Headline(d.Name, "exported", ui.ToneDone)
+	p.Rows([]string{"file", d.File}, []string{"size", ui.Bytes(d.Size)},
+		[]string{"files", strconv.Itoa(d.Files)}, []string{"series", d.Series})
+	return p.Err()
 }

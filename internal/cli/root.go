@@ -136,6 +136,7 @@ type DatasetService interface {
 	CreateDatabase(ctx context.Context, req app.CreateDatabaseRequest) (app.CreateDatabaseResult, error)
 	CloneDatabase(ctx context.Context, req app.CloneDatabaseRequest) (app.CloneDatabaseResult, error)
 	RestoreDatabase(ctx context.Context, req app.RestoreDatabaseRequest) (app.RestoreDatabaseResult, error)
+	ExportDatabase(ctx context.Context, req app.ExportDatabaseRequest) (app.ExportDatabaseResult, error)
 }
 
 func (d Dependencies) datasets() DatasetService {
