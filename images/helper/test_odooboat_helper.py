@@ -248,3 +248,29 @@ class CreateMain(unittest.TestCase):
             code, report = self.run_main(json.dumps(request()))
         self.assertEqual((code, report), (0, ok))
         create.assert_called_once_with(request(), "/c.conf", "odooboat_staging")
+
+
+class ReadRecords(unittest.TestCase):
+    def test_records(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(root))
+        write(os.path.join(root, "demo.json"), '{"schema": 1, "origin": {"kind": "created"}}')
+        write(os.path.join(root, "bad.json"), "{")
+        write(os.path.join(root, "list.json"), "[]")
+        write(os.path.join(root, "notes.txt"), "{}")
+        write(os.path.join(root, ".demo.json.tmp"), "{}")
+        os.makedirs(os.path.join(root, "x.json"))
+        records = helper.read_records(root)
+        self.assertEqual(records["demo"], {"schema": 1, "origin": {"kind": "created"}})
+        self.assertIsNone(records["bad"])
+        self.assertIsNone(records["list"])
+        self.assertEqual(sorted(records), ["bad", "demo", "list"])
+
+    def test_missing_directory(self):
+        self.assertEqual(helper.read_records("/nonexistent/odooboat/datasets"), {})
+
+    def test_main(self):
+        out = io.StringIO()
+        with mock.patch.object(helper, "read_records", return_value={"demo": None}), mock.patch("sys.stdout", out):
+            code = helper.main(["records", "--dir", "/d"])
+        self.assertEqual((code, json.loads(out.getvalue())), (0, {"protocol": 1, "records": {"demo": None}}))

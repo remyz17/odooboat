@@ -24,7 +24,8 @@ func newDBListCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		Short: "List the environment's databases with their series and state, without changing anything",
 		Long: "List the databases of the running environment. STATE is ready, throwaway (ob-test-),\n" +
 			"in preparation (a clone or restore not yet finished), or closed (connections\n" +
-			"disabled). DEFAULT marks the database shell and psql use without -d.",
+			"disabled). FROM is how odooboat made it (created, cloned, restored), or — when\n" +
+			"unknown. DEFAULT marks the database shell and psql use without -d.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			result, err := deps.datasets().ListDatabases(cmd.Context(), app.DatabaseListRequest{Selector: global.selector(cmd, deps)})
