@@ -32,6 +32,8 @@ const (
 	ResourceDatasetRecord ResourceKind = "dataset-record"
 	ResourceLayer         ResourceKind = "layer"
 	ResourceBuildStep     ResourceKind = "build-step"
+	// ResourceModules names the modules a job acts on: "update sale,stock".
+	ResourceModules ResourceKind = "modules"
 )
 
 // StepKind names what a step does.
@@ -46,6 +48,10 @@ const (
 	StepReplace StepKind = "replace"
 	StepRemove  StepKind = "remove"
 	StepWait    StepKind = "wait"
+	// StepStop stops a container that is started again later; StepJob runs
+	// a job container (ADR 0013 §7).
+	StepStop StepKind = "stop"
+	StepJob  StepKind = "job"
 )
 
 // Outcome is how a step finished. Interrupted is reported when the

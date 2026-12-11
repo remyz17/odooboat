@@ -235,6 +235,12 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	}
 	result.Warnings = desired.Warnings
 
+	leftovers, err := removeLeftoverJobs(ctx, stores.containers, env.WorkspaceID, env.Binding.ID, t)
+	result.Resources = append(result.Resources, leftovers...)
+	if err != nil {
+		return result, partial(err, result.Resources)
+	}
+
 	observed, err := observe(ctx, stores, desired)
 	if err != nil {
 		return result, err

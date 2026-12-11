@@ -47,6 +47,19 @@ type resourceEngine struct {
 	sessionOutput func(runtime.ExecRequest) (stdout, stderr string, code int)
 	// failures makes the named calls fail (see failingCalls).
 	failures map[string]error
+	// jobRun, when set, runs a started container of role job: its outputs
+	// are what ContainerLogs of the job writes, and it exits with exit.
+	// jobBlock, when set, holds a job's logs until it is closed or the
+	// context ends, with the job running meanwhile.
+	jobRun     func(spec runtime.ContainerSpec, files map[string][]byte) (stdout, stderr string, exit int)
+	jobBlock   chan struct{}
+	jobOutputs map[string]fakeJobOutput
+	specs      map[string]runtime.ContainerSpec // by container ID
+}
+
+type fakeJobOutput struct {
+	stdout, stderr string
+	exit           int
 }
 
 func (e *resourceEngine) injected(call string) error { return e.failures[call] }
@@ -154,6 +167,10 @@ func (e *resourceEngine) CreateContainer(_ context.Context, spec runtime.Contain
 	}
 	e.containers[spec.Name] = &runtime.ContainerInfo{ID: id, Name: spec.Name, ImageID: spec.Image, Labels: spec.Labels,
 		State: runtime.ContainerCreated, Ports: ports}
+	if e.specs == nil {
+		e.specs = map[string]runtime.ContainerSpec{}
+	}
+	e.specs[id] = spec
 	e.record("create %s", spec.Name)
 	return id, nil
 }
@@ -189,8 +206,19 @@ func (e *resourceEngine) StartContainer(_ context.Context, id string) error {
 		return fmt.Errorf("%w: %s", runtime.ErrNotFound, id)
 	}
 	c.State = runtime.ContainerRunning
-	if role := runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role; role != "" && role == e.exitOnStart {
+	role := runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role
+	if role != "" && role == e.exitOnStart {
 		c.State, c.ExitCode = runtime.ContainerExited, 1
+	}
+	if role == runtime.RoleJob && e.jobRun != nil {
+		stdout, stderr, exit := e.jobRun(e.specs[id], e.copied[id])
+		if e.jobOutputs == nil {
+			e.jobOutputs = map[string]fakeJobOutput{}
+		}
+		e.jobOutputs[id] = fakeJobOutput{stdout, stderr, exit}
+		if e.jobBlock == nil {
+			c.State, c.ExitCode = runtime.ContainerExited, exit
+		}
 	}
 	e.record("start %s", c.Name)
 	return nil
@@ -250,11 +278,25 @@ func (e *resourceEngine) ExecContainer(ctx context.Context, id string, req runti
 	return runtime.ExecResult{ExitCode: code}, nil
 }
 
-func (e *resourceEngine) ContainerLogs(_ context.Context, id string, opts runtime.LogOptions, _, stderr io.Writer) error {
-	if e.byID(id) == nil {
+func (e *resourceEngine) ContainerLogs(ctx context.Context, id string, opts runtime.LogOptions, stdout, stderr io.Writer) error {
+	c := e.byID(id)
+	if c == nil {
 		return fmt.Errorf("%w: %s", runtime.ErrNotFound, id)
 	}
 	e.logCalls = append(e.logCalls, logCall{id: id, opts: opts})
+	if out, ok := e.jobOutputs[id]; ok {
+		if e.jobBlock != nil && c.State == runtime.ContainerRunning {
+			select {
+			case <-e.jobBlock:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			c.State, c.ExitCode = runtime.ContainerExited, out.exit
+		}
+		_, _ = io.WriteString(stderr, out.stderr)
+		_, err := io.WriteString(stdout, out.stdout)
+		return err
+	}
 	_, err := io.WriteString(stderr, "fatal: database is gone\n")
 	return err
 }
