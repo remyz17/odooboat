@@ -66,7 +66,13 @@ func runJob(ctx context.Context, containers runtime.ContainerStore, job envspec.
 		return jobOutput{}, err
 	}
 	cleanup := context.WithoutCancel(ctx)
+	finished := false
 	defer func() {
+		// A start cancelled on the client side may have started the job
+		// on the engine: anything but a finished job is stopped first.
+		if !finished {
+			_ = ignoreNotFound(containers.StopContainer(cleanup, id, jobStopGrace))
+		}
 		_ = ignoreNotFound(containers.RemoveContainer(cleanup, id))
 	}()
 	if len(job.Files) > 0 {
@@ -88,10 +94,9 @@ func runJob(ctx context.Context, containers runtime.ContainerStore, job envspec.
 		info, err = waitExited(ctx, containers, id)
 	}
 	if err == nil {
+		finished = true
 		return jobOutput{Stdout: stdout.buf.Bytes(), ExitCode: info.ExitCode}, nil
 	}
-	// The job may still run: it is stopped before its removal.
-	_ = ignoreNotFound(containers.StopContainer(cleanup, id, jobStopGrace))
 	if ctx.Err() != nil {
 		return jobOutput{}, ctx.Err()
 	}

@@ -499,3 +499,29 @@ func TestModuleUninstallNotInstalled(t *testing.T) {
 		t.Errorf("asked %v, calls %v, result %+v", asked, f.engine.calls, result)
 	}
 }
+
+func TestModuleHelperDiedResetsStates(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) {
+		// Odoo commits the transient state before loading, then the
+		// process is killed.
+		f.pg.modules["sale"].state = "to upgrade"
+		return "", "Killed\n", 137
+	}
+	f.engine.calls = nil
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrModule) {
+		t.Fatalf("err = %v", err)
+	}
+	reset, start := slices.Index(f.engine.calls, "sql reset"), slices.Index(f.engine.calls, "start "+f.odooName())
+	if reset < 0 || start < reset {
+		t.Fatalf("calls = %v", f.engine.calls)
+	}
+	if f.pg.modules["sale"].state != "installed" {
+		t.Errorf("sale is %s", f.pg.modules["sale"].state)
+	}
+	if len(result.Modules) != 1 || result.Modules[0].Name != "sale" || result.Modules[0].After != "installed" ||
+		result.Modules[0].Outcome != "failed" {
+		t.Errorf("modules = %+v", result.Modules)
+	}
+}

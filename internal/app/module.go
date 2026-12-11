@@ -322,12 +322,13 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 
 	var out jobOutput
 	var jobErr error
+	reported := false
 	if stopErr == nil {
 		run := t.start("", StepJob, Subject{Kind: ResourceModules, Name: string(action) + " " + strings.Join(pending, ",")})
 		out, jobErr = runJob(ctx, stores.containers, job, run)
 		if jobErr == nil {
 			result.Ran = true
-			jobErr = applyModuleReport(result, action, out, modules, unchanged)
+			reported, jobErr = applyModuleReport(result, action, out, modules, unchanged)
 		}
 		run.finish(ctx, jobErr)
 	}
@@ -335,11 +336,15 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	// Odoo starts again whatever happened, on a context the interruption
 	// does not end (ADR 0013 §3 step 5, §8).
 	interrupted := ctx.Err() != nil
-	rctx := ctx
-	if interrupted {
-		var cancel context.CancelFunc
-		rctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
-		defer cancel()
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
+	defer cancel()
+	// A helper that reported caught its own failure and Odoo reset the
+	// states; one that died, was stopped, or could not be followed may
+	// have left them transient, and the start would resume its work
+	// (A1.1).
+	readBack := stopErr == nil && !reported
+	if readBack {
+		result.Ran = true
 		if _, err := b.runSQL(rctx, pg, db, resetModuleStatesScript, nil); err != nil {
 			result.Problems = append(result.Problems, "resetting transient module states: "+err.Error())
 		}
@@ -356,11 +361,12 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 		result.URL = odooURL(info)
 	}
 
-	if interrupted {
-		result.Ran = true
+	if readBack {
 		if after, err := b.moduleStates(rctx, pg, db, modules); err == nil {
-			result.Modules = interruptedReports(action, modules, known, after)
+			result.Modules = readBackReports(action, modules, known, after)
 		}
+	}
+	if interrupted {
 		if readyErr != nil {
 			result.Problems = append(result.Problems, readyErr.Error())
 		}
@@ -451,12 +457,12 @@ func describeModules(names []string) string {
 	return "modules " + strings.Join(names, ", ")
 }
 
-// applyModuleReport fills result from the helper's output and returns the
-// error the operation ends with.
-func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput, requested []string, unchanged map[string]ModuleReport) error {
+// applyModuleReport fills result from the helper's output and returns
+// whether the helper reported, and the error the operation ends with.
+func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput, requested []string, unchanged map[string]ModuleReport) (bool, error) {
 	var report helperModuleReport
 	if err := json.Unmarshal(out.Stdout, &report); err != nil || report.Protocol != helperProtocol {
-		return fmt.Errorf("%w: the helper wrote no readable result (exit %d)", ErrModule, out.ExitCode)
+		return false, fmt.Errorf("%w: the helper wrote no readable result (exit %d)", ErrModule, out.ExitCode)
 	}
 	var reports []ModuleReport
 	for _, m := range report.Modules {
@@ -471,13 +477,13 @@ func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput,
 	result.Problems = append(result.Problems, report.Problems...)
 	switch {
 	case report.OK:
-		return nil
+		return true, nil
 	case report.Error != nil:
-		return fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message)
+		return true, fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message)
 	case len(report.Problems) > 0:
-		return fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
+		return true, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
 	}
-	return fmt.Errorf("%w: module %s failed (exit %d)", ErrModule, action, out.ExitCode)
+	return true, fmt.Errorf("%w: module %s failed (exit %d)", ErrModule, action, out.ExitCode)
 }
 
 // mergeModuleReports lists the requested modules in request order, from
@@ -499,9 +505,9 @@ func mergeModuleReports(requested []string, unchanged map[string]ModuleReport, r
 	return merged
 }
 
-// interruptedReports are the requested modules as read back after an
-// interrupted job: what the job committed stays.
-func interruptedReports(action ModuleAction, requested []string, before map[string]moduleState, after []moduleState) []ModuleReport {
+// readBackReports are the requested modules as read back after a job that
+// was interrupted or gave no result: what the job committed stays.
+func readBackReports(action ModuleAction, requested []string, before map[string]moduleState, after []moduleState) []ModuleReport {
 	reports := []ModuleReport{}
 	for _, name := range requested {
 		b := before[name]

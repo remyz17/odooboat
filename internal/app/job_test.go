@@ -159,3 +159,19 @@ func TestUpRemovesLeftoverJob(t *testing.T) {
 		t.Error("another environment's job was removed")
 	}
 }
+
+func TestRunJobStartFailsStopsTheJob(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	result := f.mustUp()
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) { return "", "", 0 }
+	f.engine.failures = map[string]error{"start": errors.New("start cancelled after the daemon started it")}
+	job := f.testJob(result)
+	f.engine.calls = nil
+	if _, err := runJob(context.Background(), f.engine, job, newTracker(nil).start("", StepJob, Subject{})); err == nil {
+		t.Fatal("no error")
+	}
+	stop, remove := slices.Index(f.engine.calls, "stop "+job.Spec.Name), slices.Index(f.engine.calls, "remove "+job.Spec.Name)
+	if stop < 0 || remove < stop {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}

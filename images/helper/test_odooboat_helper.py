@@ -612,5 +612,42 @@ class ModuleMain(unittest.TestCase):
         self.assertIn("fake", report["error"]["traceback"])
 
 
+class RunModuleRegistryFails(unittest.TestCase):
+    """A broken import in any module makes Registry() raise: the states read
+    before it must keep the report to the requested module, failed."""
+
+    def test_report_keeps_the_requested_module(self):
+        rows = [("base", "installed", "18.0.1.3"), ("web", "installed", "18.0.1.0"), ("my_mod", "installed", "18.0.1.0")]
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, *args):
+                pass
+
+            def fetchall(self):
+                return rows
+
+        def registry(name):
+            raise ImportError("No module named 'missing'")
+
+        fake = types.SimpleNamespace(
+            sql_db=types.SimpleNamespace(db_connect=lambda db: types.SimpleNamespace(cursor=Cursor), close_all=lambda: None),
+            modules=types.SimpleNamespace(registry=types.SimpleNamespace(Registry=registry)),
+            api=types.SimpleNamespace(SUPERUSER_ID=1))
+        import logging
+        before = list(logging.getLogger().handlers)
+        self.addCleanup(lambda: setattr(logging.getLogger(), "handlers", before))
+        with mock.patch.object(helper, "_load_odoo", return_value=fake):
+            report = helper.run_module("/c", {"action": "update", "database": "demo", "modules": ["my_mod"]})
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"]["type"], "ImportError")
+        self.assertEqual([(m["name"], m["outcome"]) for m in report["modules"]], [("my_mod", "failed")])
+
+
 if __name__ == "__main__":
     unittest.main()
