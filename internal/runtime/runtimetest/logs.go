@@ -116,3 +116,31 @@ func testLogs(t *testing.T, connect Factory) {
 		}
 	})
 }
+
+// testJobStreams covers what a job container needs (ADR 0013 §3): following
+// the logs of a container that exits ends with its two streams apart, and
+// its exit code is read after.
+func testJobStreams(t *testing.T, connect Factory) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	engine := connect(ctx, t)
+	defer engine.Close()
+	requireCapabilities(t, engine, runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapLogsFollow,
+		runtime.CapLogsFollowEnds, runtime.CapLogsSeparateStreams, runtime.CapContainerExitStatus)
+	f := newFixture(ctx, t, engine)
+
+	id := f.container("job", "", nil, nil, "sh", "-c", "echo out; echo err >&2; exit 3")
+	if err := f.containers.StartContainer(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := f.containers.ContainerLogs(ctx, id, runtime.LogOptions{Follow: true, Tail: -1}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if stdout.String() != "out\n" || stderr.String() != "err\n" {
+		t.Fatalf("stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+	if info := f.waitState(id, runtime.ContainerExited); info.ExitCode != 3 {
+		t.Fatalf("exit code = %d, want 3", info.ExitCode)
+	}
+}
