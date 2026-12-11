@@ -10,10 +10,11 @@ import (
 )
 
 // confirmer returns the confirmation a destructive operation asks before
-// any change (ADR 0011 A1). With yes it always confirms. Otherwise it asks
+// any change (ADR 0011 A1); verb names the operation in the hint. With yes
+// it always confirms. Otherwise it asks
 // on stderr only when stdin and stderr are both terminals, and fails
 // naming --yes when they are not. Only y or yes, in any case, confirms.
-func confirmer(deps Dependencies, global *globalFlags, yes bool) func(context.Context, string) (bool, error) {
+func confirmer(deps Dependencies, global *globalFlags, yes bool, verb string) func(context.Context, string) (bool, error) {
 	return func(ctx context.Context, question string) (bool, error) {
 		if yes {
 			return true, nil
@@ -21,7 +22,7 @@ func confirmer(deps Dependencies, global *globalFlags, yes bool) func(context.Co
 		terminal := deps.terminal()
 		if !terminal.StdinIsTerminal() || !terminal.StderrIsTerminal() {
 			return false, app.WithHint(fmt.Errorf("%w: no terminal to ask on", app.ErrNotConfirmed),
-				"pass --yes to drop without confirmation")
+				"pass --yes to "+verb+" without confirmation")
 		}
 		if global.present != nil {
 			global.present.Flush()

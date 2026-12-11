@@ -92,6 +92,8 @@ type Dependencies struct {
 	Access AccessService
 	// Datasets serves the db commands; nil means Workspace.
 	Datasets DatasetService
+	// Modules serves the module commands; nil means Workspace.
+	Modules ModuleService
 	// Getenv reads process controls such as TERM and CI; nil means os.Getenv.
 	Getenv func(string) string
 	// Now stamps progress events; nil means time.Now.
@@ -144,6 +146,20 @@ func (d Dependencies) datasets() DatasetService {
 		return d.Workspace
 	}
 	return d.Datasets
+}
+
+// ModuleService is the module operations the CLI drives (ADR 0013).
+type ModuleService interface {
+	ModuleInstall(ctx context.Context, req app.ModuleRequest) (app.ModuleResult, error)
+	ModuleUpdate(ctx context.Context, req app.ModuleRequest) (app.ModuleResult, error)
+	ModuleUninstall(ctx context.Context, req app.ModuleRequest) (app.ModuleResult, error)
+}
+
+func (d Dependencies) modules() ModuleService {
+	if d.Modules == nil {
+		return d.Workspace
+	}
+	return d.Modules
 }
 
 func (d Dependencies) terminal() Terminal {
@@ -255,6 +271,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 	root.AddCommand(newUpCommand(deps, global), newDownCommand(deps, global), newStatusCommand(deps, global))
 	root.AddCommand(newLogsCommand(deps, global), newExecCommand(deps, global), newShellCommand(deps, global), newPsqlCommand(deps, global))
 	root.AddCommand(newDBCommand(deps, global))
+	root.AddCommand(newModuleCommand(deps, global))
 	return root
 }
 

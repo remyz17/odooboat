@@ -32,6 +32,7 @@ var errorClasses = []errorClass{
 	{"incompatible-data", ExitConflict, []error{app.ErrIncompatibleData}},
 	{"not-ready", ExitNotReady, []error{app.ErrNotReady}},
 	{"not-running", ExitNotRunning, []error{app.ErrNotRunning}},
+	{"module", ExitError, []error{app.ErrModule}},
 	{"database", ExitError, []error{app.ErrDatabase}},
 	{"not-confirmed", ExitError, []error{app.ErrNotConfirmed}},
 	{"termination-unconfirmed", ExitError, []error{app.ErrTerminationUnconfirmed}},

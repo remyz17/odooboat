@@ -148,7 +148,7 @@ func TestConfirmer(t *testing.T) {
 		t.Helper()
 		var stderr bytes.Buffer
 		deps := Dependencies{Stdin: stdin, Stderr: &stderr, Terminal: terminal}
-		ok, err := confirmer(deps, &globalFlags{}, yes)(context.Background(), `Drop database "demo" and its filestore?`)
+		ok, err := confirmer(deps, &globalFlags{}, yes, "drop")(context.Background(), `Drop database "demo" and its filestore?`)
 		return ok, err, stderr.String()
 	}
 	both := promptTerminal{stdin: true, stderr: true}
@@ -176,7 +176,7 @@ func TestConfirmer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := confirmer(Dependencies{Stdin: blockingReader{}, Stderr: io.Discard, Terminal: both}, &globalFlags{}, false)(ctx, "Drop?")
+		_, err := confirmer(Dependencies{Stdin: blockingReader{}, Stderr: io.Discard, Terminal: both}, &globalFlags{}, false, "drop")(ctx, "Drop?")
 		done <- err
 	}()
 	cancel()
