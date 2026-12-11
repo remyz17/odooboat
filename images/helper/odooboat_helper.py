@@ -589,7 +589,11 @@ def run_module(config_path, request):
         raise ValueError("unknown action %r" % action)
 
     before, problems, error = {}, [], None
+    # Read before the registry: a module that fails to import makes
+    # Registry() raise, and the report must still compare with the start.
     try:
+        with odoo.sql_db.db_connect(database).cursor() as cr:
+            before = _module_states(cr)
         registry = odoo.modules.registry.Registry(database)
         with registry.cursor() as cr:
             env = odoo.api.Environment(cr, odoo.api.SUPERUSER_ID, {})
