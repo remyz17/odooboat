@@ -54,7 +54,7 @@ func newDBDropCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			result, err := deps.datasets().DropDatabase(cmd.Context(), app.DropDatabaseRequest{
 				Selector: global.selector(cmd, deps), Name: args[0], Wait: lockWait,
-				Confirm: confirmer(deps, global, yes), Reporter: global.reporter(),
+				Confirm: confirmer(deps, global, yes, "drop"), Reporter: global.reporter(),
 			})
 			if err != nil {
 				return err
@@ -165,7 +165,7 @@ func newDBRestoreCommand(deps Dependencies, global *globalFlags) *cobra.Command 
 			result, err := deps.datasets().RestoreDatabase(cmd.Context(), app.RestoreDatabaseRequest{
 				Selector: global.selector(cmd, deps), Name: args[0], File: hostPath(deps, args[1]),
 				Filestore: hostPath(deps, filestore), Replace: replace, NoNeutralize: noNeutralize, KeepIdentity: keepIdentity,
-				Confirm: confirmer(deps, global, yes), Wait: lockWait, Reporter: global.reporter(),
+				Confirm: confirmer(deps, global, yes, "replace"), Wait: lockWait, Reporter: global.reporter(),
 			})
 			if err != nil {
 				return err
