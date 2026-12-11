@@ -313,3 +313,35 @@ func TestDuplicateWorkspacePrintsTextThenFails(t *testing.T) {
 		}
 	}
 }
+
+func moduleTextResult() app.ModuleResult {
+	return app.ModuleResult{Environment: "dev", Database: "demo", Action: app.ModuleActionUpdate, OK: true,
+		URL: "http://127.0.0.1:54321",
+		Modules: []app.ModuleReport{
+			{Name: "sale", Requested: true, Before: "installed", After: "installed", VersionBefore: "18.0.1.0", VersionAfter: "18.0.1.1", Outcome: "updated"},
+			{Name: "stock", Requested: true, Before: "installed", After: "installed", VersionBefore: "18.0.1.2", VersionAfter: "18.0.1.2", Outcome: "updated"},
+			{Name: "sale_stock", Before: "uninstalled", After: "installed", VersionAfter: "18.0.1.0", Outcome: "installed"},
+		},
+		Messages: []app.ModuleMessage{
+			{Level: "warning", Logger: "odoo.addons.mail.models", Module: "mail", Message: "deprecated call", Count: 4},
+			{Level: "error", Logger: "odoo.addons.sale.models.sale_order", Module: "sale", Message: "field defined twice",
+				Traceback: "Traceback (most recent call last):\n  File \"x.py\", line 1", Count: 3},
+			{Level: "warning", Logger: "odoo.addons.mail.controllers", Module: "mail", Message: "markdown2 is not installed", Count: 1},
+			{Level: "warning", Logger: "odoo.modules.module", Message: "missing license", Count: 2},
+		},
+		Problems: []string{}, Warnings: []string{"module stock was left in a transient state by an interrupted run and was reset"}}
+}
+
+func TestModuleText(t *testing.T) {
+	failed := moduleTextResult()
+	failed.OK, failed.Messages, failed.Warnings, failed.MessagesTruncated = false, nil, nil, 12
+	failed.Modules = []app.ModuleReport{{Name: "sale", Requested: true, Before: "installed", After: "installed",
+		VersionBefore: "18.0.1.0", VersionAfter: "18.0.1.0", Outcome: "failed"}}
+	failed.Error = &app.ModuleError{Type: "ParseError", Message: "while parsing views.xml:3",
+		Traceback: "Traceback (most recent call last):\n  File \"loading.py\", line 9\nodoo.tools.convert.ParseError: while parsing views.xml:3"}
+	for name, result := range map[string]app.ModuleResult{"module_updated": moduleTextResult(), "module_failed": failed} {
+		t.Run(name, func(t *testing.T) {
+			goldenText(t, name, renderText(t, moduleText(result), unicodeCaps))
+		})
+	}
+}

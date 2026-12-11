@@ -1,0 +1,10 @@
+demo  ✓ updated
+  url          http://127.0.0.1:54321
+  sale         updated     installed                 18.0.1.0 → 18.0.1.1
+  stock        updated     installed
+  sale_stock   installed   uninstalled → installed   18.0.1.0
+  error odoo.addons.sale.models.sale_order: field defined twice (3 times)
+    Traceback (most recent call last):
+      File "x.py", line 1
+  other messages: mail 5, (no module) 2
+  ⚠ module stock was left in a transient state by an interrupted run and was reset
