@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -527,10 +526,47 @@ func interruptedReports(action ModuleAction, requested []string, before map[stri
 	return reports
 }
 
-// confirmUninstall is completed by ModuleUninstall (Task 5).
-var errUninstallUnsupported = errors.New("uninstall is not implemented yet")
+// dependentsScript lists, transitively, the modules that depend on the
+// comma-joined modules of psql variable modules and are not already being
+// removed, as Odoo's downstream_dependencies does.
+const dependentsScript = `WITH RECURSIVE dependents(name) AS (
+  SELECT unnest(string_to_array(:'modules', ','))
+  UNION
+  SELECT m.name FROM ir_module_module_dependency d
+  JOIN ir_module_module m ON m.id = d.module_id
+  JOIN dependents ON d.name = dependents.name
+  WHERE m.state NOT IN ('uninstalled', 'uninstallable', 'to remove')
+)
+SELECT coalesce(json_agg(name ORDER BY name), '[]') FROM dependents
+WHERE name <> ALL(string_to_array(:'modules', ','));
+`
 
-func (b boundEnvironment) confirmUninstall(context.Context, runtime.ContainerInfo, string, []string,
-	func(context.Context, string) (bool, error)) ([]string, error) {
-	return nil, errUninstallUnsupported
+// confirmUninstall lists the dependents an uninstall of modules removes
+// too, asks once, and returns the confirmed set (ADR 0013 §4).
+func (b boundEnvironment) confirmUninstall(ctx context.Context, pg runtime.ContainerInfo, db string, modules []string,
+	confirm func(context.Context, string) (bool, error)) ([]string, error) {
+	out, err := b.runSQL(ctx, pg, db, dependentsScript, map[string]string{"modules": strings.Join(modules, ",")})
+	if err != nil {
+		return nil, err
+	}
+	var dependents []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &dependents); err != nil {
+		return nil, fmt.Errorf("%w: reading dependent modules: %v", ErrDatabase, err)
+	}
+	question := "Uninstall " + strings.Join(modules, ", ")
+	if len(dependents) > 0 {
+		question += " and their dependents " + strings.Join(dependents, ", ")
+	}
+	question += "? Their data is deleted."
+	if confirm == nil {
+		return nil, fmt.Errorf("%w: uninstalling %s needs a confirmation", ErrNotConfirmed, strings.Join(modules, ", "))
+	}
+	ok, err := confirm(ctx, question)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: nothing was uninstalled", ErrNotConfirmed)
+	}
+	return append(slices.Clone(modules), dependents...), nil
 }
