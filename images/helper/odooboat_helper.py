@@ -19,16 +19,25 @@ exits 1 when the server is not ready yet. The caller polls (ADR 0009 §5).
 creates a database owned by ROLE until odooboat publishes it, verifies it,
 installs the requested modules, and prints a JSON report; it exits 1 when
 the database is not what was requested (ADR 0012 §5, A2, A3).
+
+    python -I odooboat_helper.py module --config CONF --request request.json
+
+installs, updates or uninstalls modules through ir.module.module in this
+process, and prints one JSON result with Odoo's warnings as data on the
+original stdout; anything else written to stdout goes to stderr. It exits 1
+when the action was refused or raised (ADR 0013 §5, A1).
 """
 
 import argparse
 import importlib.util
 import json
+import logging
 import os
 import re
 import signal
 import subprocess
 import sys
+import traceback
 import urllib.error
 import urllib.request
 
@@ -440,6 +449,195 @@ def read_records(directory):
     return records
 
 
+MESSAGE_LIMIT = 200
+
+MODULE_METHODS = {
+    "install": "button_immediate_install",
+    "update": "button_immediate_upgrade",
+    "uninstall": "button_immediate_uninstall",
+}
+
+
+def module_of(logger_name):
+    """The module of a logger under odoo.addons.<name>, else ""."""
+    parts = logger_name.split(".")
+    if len(parts) >= 3 and parts[0] == "odoo" and parts[1] == "addons":
+        return parts[2]
+    return ""
+
+
+class MessageCollector:
+    """Records merged on (level, logger, message), in order of first
+    appearance; at most limit distinct ones are kept, truncated counts the
+    others (ADR 0013 §6)."""
+
+    def __init__(self, limit=MESSAGE_LIMIT):
+        self.limit = limit
+        self.truncated = 0
+        self._kept = {}
+        self._dropped = set()
+
+    def add(self, level, logger, message, traceback_text):
+        key = (level, logger, message)
+        kept = self._kept.get(key)
+        if kept is not None:
+            kept["count"] += 1
+            return
+        if len(self._kept) >= self.limit:
+            if key not in self._dropped:
+                self._dropped.add(key)
+                self.truncated += 1
+            return
+        self._kept[key] = {"level": level, "logger": logger, "module": module_of(logger),
+                           "message": message, "traceback": traceback_text, "count": 1}
+
+    def messages(self):
+        return list(self._kept.values())
+
+
+class CaptureHandler(logging.Handler):
+    """Feeds WARNING and above to a collector. The level name comes from the
+    number: Odoo's colored formatter rewrites record.levelname."""
+
+    def __init__(self, collector, level=logging.WARNING):
+        logging.Handler.__init__(self, level)
+        self.collector = collector
+
+    def emit(self, record):
+        try:
+            text = ""
+            if record.exc_info:
+                text = "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
+            self.collector.add(logging.getLevelName(record.levelno).lower(), record.name, record.getMessage(), text)
+        except Exception:
+            self.handleError(record)
+
+
+def module_request_problems(action, requested, states, confirmed=(), downstream=()):
+    """What makes a module request impossible, checked after update_list()
+    and before any change (ADR 0013 §5 step 4). states maps the names
+    known to the database to their state."""
+    problems = []
+    for name in requested:
+        state = states.get(name)
+        if action == "uninstall" and name == "base":
+            problems.append("base cannot be uninstalled")
+        elif state is None:
+            problems.append("module %s is unknown" % name)
+        elif action == "install" and state == "uninstallable":
+            problems.append("module %s is not installable" % name)
+        elif action == "update" and state != "installed":
+            problems.append("module %s is not installed" % name)
+    if action == "uninstall":
+        extra = sorted(set(downstream) - set(confirmed) - set(requested))
+        if extra:
+            problems.append("uninstalling %s also uninstalls %s, which %s not confirmed"
+                            % (", ".join(requested), ", ".join(extra), "was" if len(extra) == 1 else "were"))
+    return problems
+
+
+def module_outcome(action, requested, ok, before, after):
+    """The outcome of one module, from its (state, version) before and after
+    the run; None is a module the database did not know."""
+    state_before, version_before = before or ("", "")
+    state_after, version_after = after or ("", "")
+    if state_after == "installed" and state_before != "installed":
+        return "installed"
+    if state_before == "installed" and state_after == "uninstalled":
+        return "uninstalled"
+    if state_before == "installed" and state_after == "installed" and (
+            version_before != version_after or (action == "update" and requested and ok)):
+        return "updated"
+    if requested and not ok:
+        return "failed"
+    return "unchanged"
+
+
+def module_reports(action, requested, ok, before, after):
+    """The requested modules in request order, then every other module whose
+    state or version changed, by name."""
+    changed = sorted(n for n in set(before) | set(after) if n not in requested and before.get(n) != after.get(n))
+    reports = []
+    for name in list(requested) + changed:
+        b, a = before.get(name), after.get(name)
+        reports.append({
+            "name": name, "requested": name in requested,
+            "before": b[0] if b else "", "after": a[0] if a else "",
+            "version_before": b[1] if b else "", "version_after": a[1] if a else "",
+            "outcome": module_outcome(action, name in requested, ok, b, a),
+        })
+    return reports
+
+
+def _module_states(cr):
+    cr.execute("SELECT name, state, latest_version FROM ir_module_module")
+    return {name: (state, version or "") for name, state, version in cr.fetchall()}
+
+
+def run_module(config_path, request):
+    """Installs, updates or uninstalls request["modules"] on
+    request["database"] with the Apps screen's methods (ADR 0013 §5). No
+    SIGTERM handler: the default disposition ends the process at once and
+    PostgreSQL rolls back the open transaction (A1.2)."""
+    odoo = _load_odoo(config_path)
+    collector = MessageCollector()
+    logging.getLogger().addHandler(CaptureHandler(collector))
+    action, database = request["action"], request["database"]
+    modules = list(request["modules"])
+    confirmed = list(request.get("confirmed") or [])
+    if action not in MODULE_METHODS:
+        raise ValueError("unknown action %r" % action)
+
+    before, problems, error = {}, [], None
+    try:
+        registry = odoo.modules.registry.Registry(database)
+        with registry.cursor() as cr:
+            env = odoo.api.Environment(cr, odoo.api.SUPERUSER_ID, {})
+            model = env["ir.module.module"]
+            model.update_list()
+            before = _module_states(cr)
+            records = model.search([("name", "in", modules)])
+            downstream = records.downstream_dependencies().mapped("name") if action == "uninstall" else []
+            problems = module_request_problems(action, modules, {n: s for n, (s, _) in before.items()},
+                                               confirmed, downstream)
+            if not problems:
+                getattr(records, MODULE_METHODS[action])()
+    except Exception as exc:  # the action's failure is the result, never raised
+        error = {"type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc().rstrip("\n")}
+    try:
+        with odoo.sql_db.db_connect(database).cursor() as cr:
+            after = _module_states(cr)
+    finally:
+        odoo.sql_db.close_all()
+    ok = error is None and not problems
+    return {"protocol": PROTOCOL, "ok": ok,
+            "modules": module_reports(action, modules, ok, before, after),
+            "messages": collector.messages(), "messages_truncated": collector.truncated,
+            "error": error, "problems": problems}
+
+
+def module_main(config_path, request_path):
+    """Runs run_module with fd 1 pointed at fd 2, so that a print from Odoo
+    or module code cannot corrupt the result written on the saved stdout."""
+    out = os.fdopen(os.dup(1), "w")
+    sys.stdout.flush()
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    try:
+        with open(request_path, encoding="utf-8") as handle:
+            request = json.load(handle)
+        report = run_module(config_path, request)
+    except Exception as exc:  # every failure is reported, never raised
+        report = {"protocol": PROTOCOL, "ok": False, "modules": [], "messages": [], "messages_truncated": 0,
+                  "error": {"type": type(exc).__name__, "message": str(exc),
+                            "traceback": traceback.format_exc().rstrip("\n")},
+                  "problems": []}
+    json.dump(report, out, sort_keys=True)
+    out.write("\n")
+    out.flush()
+    return 0 if report["ok"] else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="odooboat_helper")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -462,8 +660,13 @@ def main(argv=None):
     manifest_parser = commands.add_parser("manifest", help="print Odoo's backup manifest of a dataset")
     manifest_parser.add_argument("--config", required=True)
     manifest_parser.add_argument("--db", required=True)
+    module_parser = commands.add_parser("module", help="install, update or uninstall modules; the request is a JSON file")
+    module_parser.add_argument("--config", required=True)
+    module_parser.add_argument("--request", required=True)
     args = parser.parse_args(argv)
 
+    if args.command == "module":
+        return module_main(args.config, args.request)
     if args.command == "manifest":
         try:
             report = {"protocol": PROTOCOL, "ok": True, "manifest": database_manifest(args.config, args.db), "problems": []}

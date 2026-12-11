@@ -434,5 +434,183 @@ class ManifestMain(unittest.TestCase):
                                                    "problems": ["manifest raised: RuntimeError: boom"]}))
 
 
+class ModuleOf(unittest.TestCase):
+    def test_addon_loggers(self):
+        self.assertEqual(helper.module_of("odoo.addons.sale.models.sale_order"), "sale")
+        self.assertEqual(helper.module_of("odoo.addons.sale"), "sale")
+
+    def test_other_loggers(self):
+        for name in ("odoo.modules.loading", "py.warnings", "", "odoo.addons"):
+            self.assertEqual(helper.module_of(name), "", name)
+
+
+class MessageCollectorTest(unittest.TestCase):
+    def test_identical_records_merge(self):
+        c = helper.MessageCollector()
+        for _ in range(3):
+            c.add("warning", "odoo.addons.a", "x", "")
+        self.assertEqual(c.messages(), [{"level": "warning", "logger": "odoo.addons.a", "module": "a",
+                                         "message": "x", "traceback": "", "count": 3}])
+        self.assertEqual(c.truncated, 0)
+
+    def test_level_distinguishes(self):
+        c = helper.MessageCollector()
+        c.add("warning", "l", "x", "")
+        c.add("error", "l", "x", "")
+        self.assertEqual([m["level"] for m in c.messages()], ["warning", "error"])
+
+    def test_limit(self):
+        c = helper.MessageCollector(limit=2)
+        for m in ("a", "b", "c", "a"):
+            c.add("warning", "l", m, "")
+        self.assertEqual([(m["message"], m["count"]) for m in c.messages()], [("a", 2), ("b", 1)])
+        self.assertEqual(c.truncated, 1)
+
+    def test_traceback_kept_whole(self):
+        c = helper.MessageCollector()
+        tb = "\n".join("line %d" % i for i in range(40))
+        c.add("error", "l", "x", tb)
+        self.assertEqual(c.messages()[0]["traceback"], tb)
+
+
+class CaptureHandlerTest(unittest.TestCase):
+    def setUp(self):
+        import logging
+        self.logging = logging
+        self.collector = helper.MessageCollector()
+        self.handler = helper.CaptureHandler(self.collector)
+        self.logger = logging.getLogger("odooboat.test.capture")
+        self.logger.setLevel(logging.DEBUG)
+        self.logger.propagate = False
+        self.logger.addHandler(self.handler)
+        self.addCleanup(self.logger.removeHandler, self.handler)
+
+    def test_info_is_ignored(self):
+        self.logger.info("hello")
+        self.assertEqual(self.collector.messages(), [])
+
+    def test_warning(self):
+        self.logger.warning("x %s", 1)
+        m = self.collector.messages()[0]
+        self.assertEqual((m["level"], m["message"], m["logger"]), ("warning", "x 1", "odooboat.test.capture"))
+
+    def test_exception_traceback(self):
+        try:
+            raise ValueError("bad")
+        except ValueError:
+            self.logger.exception("boom")
+        m = self.collector.messages()[0]
+        self.assertEqual(m["level"], "error")
+        self.assertIn("Traceback (most recent call last)", m["traceback"])
+
+    def test_py_warnings(self):
+        import warnings
+        root = self.logging.getLogger("py.warnings")
+        root.addHandler(self.handler)
+        self.addCleanup(root.removeHandler, self.handler)
+        self.logging.captureWarnings(True)
+        self.addCleanup(self.logging.captureWarnings, False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.warn("old", DeprecationWarning)
+        self.assertEqual(self.collector.messages()[0]["logger"], "py.warnings")
+
+
+class ModuleRequestProblems(unittest.TestCase):
+    def test_install_unknown(self):
+        self.assertEqual(helper.module_request_problems("install", ["x"], {}), ["module x is unknown"])
+
+    def test_update_not_installed(self):
+        self.assertEqual(helper.module_request_problems("update", ["x"], {"x": "uninstalled"}),
+                         ["module x is not installed"])
+
+    def test_uninstall_base(self):
+        self.assertEqual(helper.module_request_problems("uninstall", ["base"], {"base": "installed"}, ["base"]),
+                         ["base cannot be uninstalled"])
+
+    def test_uninstall_unconfirmed_dependent(self):
+        states = {"a": "installed", "b": "installed"}
+        self.assertEqual(helper.module_request_problems("uninstall", ["a"], states, ["a"], ["b"]),
+                         ["uninstalling a also uninstalls b, which was not confirmed"])
+        self.assertEqual(helper.module_request_problems("uninstall", ["a"], states, ["a", "b"], ["b"]), [])
+
+
+class ModuleOutcome(unittest.TestCase):
+    def test_table(self):
+        cases = [
+            ("install", True, True, ("uninstalled", ""), ("installed", "1.0"), "installed"),
+            ("install", True, True, None, ("installed", "1.0"), "installed"),
+            ("update", True, True, ("installed", "1.0"), ("installed", "1.0"), "updated"),
+            ("update", False, True, ("installed", "1.0"), ("installed", "1.1"), "updated"),
+            ("uninstall", True, True, ("installed", "1.0"), ("uninstalled", "1.0"), "uninstalled"),
+            ("install", True, False, ("uninstalled", ""), ("uninstalled", ""), "failed"),
+            ("update", True, False, ("installed", "1.0"), ("installed", "1.0"), "failed"),
+            ("install", True, True, ("installed", "1.0"), ("installed", "1.0"), "unchanged"),
+        ]
+        for action, requested, ok, before, after, want in cases:
+            self.assertEqual(helper.module_outcome(action, requested, ok, before, after), want,
+                             (action, requested, ok, before, after))
+
+
+class ModuleReports(unittest.TestCase):
+    def test_requested_first_then_changed(self):
+        before = {"b": ("uninstalled", ""), "a": ("uninstalled", ""), "z": ("uninstalled", ""),
+                  "c": ("installed", "1.0"), "d": ("installed", "1.0")}
+        after = {"b": ("installed", "1.0"), "a": ("installed", "1.0"), "z": ("installed", "2.0"),
+                 "c": ("installed", "1.0"), "d": ("installed", "1.0")}
+        reports = helper.module_reports("install", ["b", "d"], True, before, after)
+        self.assertEqual([r["name"] for r in reports], ["b", "d", "a", "z"])
+        self.assertEqual(reports[0], {"name": "b", "requested": True, "before": "uninstalled", "after": "installed",
+                                      "version_before": "", "version_after": "1.0", "outcome": "installed"})
+        self.assertEqual(reports[1]["outcome"], "unchanged")
+        self.assertFalse(reports[2]["requested"])
+
+    def test_absent_module(self):
+        reports = helper.module_reports("install", ["n"], False, {}, {})
+        self.assertEqual(reports, [{"name": "n", "requested": True, "before": "", "after": "", "version_before": "",
+                                    "version_after": "", "outcome": "failed"}])
+
+
+MODULE_MAIN = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import odooboat_helper as helper
+def fake(config_path, request):
+    print("noise")
+    if request["action"] == "update":
+        raise RuntimeError("boom")
+    return {"protocol": 1, "ok": True, "modules": [], "messages": [], "messages_truncated": 0, "error": None, "problems": []}
+helper.run_module = fake
+sys.exit(helper.main(["module", "--config", "/c", "--request", sys.argv[2]]))
+"""
+
+
+class ModuleMain(unittest.TestCase):
+    def run_main(self, action):
+        with tempfile.TemporaryDirectory() as d:
+            req = os.path.join(d, "request.json")
+            write(req, json.dumps({"protocol": 1, "action": action, "database": "demo", "modules": ["a"]}))
+            p = subprocess.run([sys.executable, "-I", "-c", MODULE_MAIN, os.path.dirname(os.path.abspath(helper.__file__)), req],
+                               capture_output=True, text=True, timeout=60)
+        return p
+
+    def test_print_goes_to_stderr(self):
+        p = self.run_main("install")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lines = p.stdout.splitlines()
+        self.assertEqual(len(lines), 1, p.stdout)
+        self.assertTrue(json.loads(lines[0])["ok"])
+        self.assertIn("noise", p.stderr)
+
+    def test_exception_is_the_error(self):
+        p = self.run_main("update")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        report = json.loads(p.stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"]["type"], "RuntimeError")
+        self.assertEqual(report["error"]["message"], "boom")
+        self.assertIn("fake", report["error"]["traceback"])
+
+
 if __name__ == "__main__":
     unittest.main()
