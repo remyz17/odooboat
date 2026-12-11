@@ -30,7 +30,9 @@ const (
 	DataDir       = "/var/lib/odoo"
 	RunDir        = "/opt/odooboat/run"
 	ConfFile      = "odoo.conf"
-	HelperPath    = "/opt/odooboat/helper/odooboat_helper.py"
+	// RequestFile carries a job's request next to odoo.conf (ADR 0013 §3).
+	RequestFile = "request.json"
+	HelperPath  = "/opt/odooboat/helper/odooboat_helper.py"
 	// Entrypoint resolves the odoo command and prepares the process
 	// environment; commands executed in a running container go through it.
 	Entrypoint   = "/opt/odooboat/bin/entrypoint"
@@ -119,6 +121,8 @@ type Desired struct {
 	Odoo     Container
 	// Warnings are reported by up and status.
 	Warnings []string
+
+	identity Identity
 }
 
 // Containers returns the containers in start order.
@@ -137,14 +141,10 @@ func New(in Inputs) (Desired, error) {
 		return runtime.ResourceName(id.Project, id.Environment, role, id.EnvironmentID)
 	}
 	labels := func(kind runtime.ResourceType, role runtime.Role, spec string, postgresMajor int) (map[string]string, error) {
-		return runtime.Ownership{
-			Scope: runtime.ScopeEnvironment, WorkspaceID: id.WorkspaceID, EnvironmentID: id.EnvironmentID,
-			Role: role, OperationID: id.OperationID, Spec: spec, PostgresMajor: postgresMajor,
-			DisplayProject: id.Project, DisplayEnvironment: id.Environment, CreatedBy: "odooboat/" + id.Version,
-		}.Labels(kind)
+		return ownershipLabels(id, kind, role, spec, postgresMajor)
 	}
 
-	var d Desired
+	d := Desired{identity: id}
 	var err error
 	if d.Network.Name, err = name(runtime.RoleEnvironment); err != nil {
 		return Desired{}, err
@@ -209,6 +209,47 @@ func New(in Inputs) (Desired, error) {
 		}
 	}
 	return d, nil
+}
+
+// ownershipLabels are the labels of a resource of this environment, created
+// by operation id.OperationID.
+func ownershipLabels(id Identity, kind runtime.ResourceType, role runtime.Role, spec string, postgresMajor int) (map[string]string, error) {
+	return runtime.Ownership{
+		Scope: runtime.ScopeEnvironment, WorkspaceID: id.WorkspaceID, EnvironmentID: id.EnvironmentID,
+		Role: role, OperationID: id.OperationID, Spec: spec, PostgresMajor: postgresMajor,
+		DisplayProject: id.Project, DisplayEnvironment: id.Environment, CreatedBy: "odooboat/" + id.Version,
+	}.Labels(kind)
+}
+
+// JobCmd runs the helper's module command on the request copied with the
+// job (ADR 0013 §5).
+func JobCmd() []string {
+	return []string{"python", "-I", HelperPath, "module", "--config", path.Join(RunDir, ConfFile),
+		"--request", path.Join(RunDir, RequestFile)}
+}
+
+// Job derives the job container of operation operationID from the Odoo
+// container, so that the two cannot drift: same image, mounts, volume,
+// network and odoo.conf, no published port (ADR 0013 §3).
+func (d Desired) Job(operationID string, request []byte) (Container, error) {
+	id := d.identity
+	id.OperationID = operationID
+	name, err := runtime.JobName(id.Project, id.Environment, id.EnvironmentID, operationID)
+	if err != nil {
+		return Container{}, err
+	}
+	odoo := d.Odoo.Spec
+	spec := runtime.ContainerSpec{
+		Name: name, Image: odoo.Image, User: odoo.User, Network: odoo.Network,
+		Env: slices.Clone(odoo.Env), Mounts: slices.Clone(odoo.Mounts), Cmd: JobCmd(),
+	}
+	files := append(slices.Clone(d.Odoo.Files), File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request})
+	job := Container{Role: runtime.RoleJob, Spec: spec, Files: files}
+	job.Hash = specHash(job.Spec, job.Files)
+	if job.Spec.Labels, err = ownershipLabels(id, runtime.ResourceContainer, runtime.RoleJob, job.Hash, 0); err != nil {
+		return Container{}, err
+	}
+	return job, nil
 }
 
 // NeedsBindMounts reports whether the Odoo container mounts host paths, which

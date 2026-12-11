@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -195,5 +196,52 @@ func TestNewRejects(t *testing.T) {
 	in.Images.Postgres = ""
 	if _, err := New(in); err == nil {
 		t.Error("no postgres image accepted")
+	}
+}
+
+func TestJob(t *testing.T) {
+	d := mustNew(t, inputs())
+	odooHash := d.Odoo.Hash
+	const op = "6f1c2d3e-4444-4444-8444-444444444444"
+	request := []byte(`{"protocol":1}`)
+	job, err := d.Job(op, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(job.Spec.Name, "-job-3f9a2c1e-6f1c2d3e") {
+		t.Errorf("name = %s", job.Spec.Name)
+	}
+	if !reflect.DeepEqual(job.Spec.Mounts, d.Odoo.Spec.Mounts) || job.Spec.Image != d.Odoo.Spec.Image ||
+		job.Spec.Network != d.Odoo.Spec.Network || !reflect.DeepEqual(job.Spec.Env, d.Odoo.Spec.Env) || job.Spec.User != d.Odoo.Spec.User {
+		t.Errorf("job spec %+v differs from odoo %+v", job.Spec, d.Odoo.Spec)
+	}
+	if len(job.Spec.Ports) != 0 {
+		t.Errorf("ports = %v", job.Spec.Ports)
+	}
+	if !reflect.DeepEqual(job.Spec.Cmd, JobCmd()) {
+		t.Errorf("cmd = %v", job.Spec.Cmd)
+	}
+	wantCmd := []string{"python", "-I", HelperPath, "module", "--config", "/opt/odooboat/run/odoo.conf", "--request", "/opt/odooboat/run/request.json"}
+	if !reflect.DeepEqual(JobCmd(), wantCmd) {
+		t.Errorf("JobCmd = %v", JobCmd())
+	}
+	claim := runtime.DecodeOwnership(runtime.ResourceContainer, job.Spec.Labels)
+	if claim.State != runtime.ClaimValid || claim.Ownership.Role != runtime.RoleJob || claim.Ownership.OperationID != op ||
+		claim.Ownership.Spec != job.Hash || job.Role != runtime.RoleJob {
+		t.Errorf("claim = %+v, hash %s", claim, job.Hash)
+	}
+	if claim.Ownership.EnvironmentID != inputs().Identity.EnvironmentID || claim.Ownership.WorkspaceID != inputs().Identity.WorkspaceID {
+		t.Errorf("claim ids = %+v", claim.Ownership)
+	}
+	if len(job.Files) != 2 || !reflect.DeepEqual(job.Files[0], d.Odoo.Files[0]) ||
+		!reflect.DeepEqual(job.Files[1], File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request}) {
+		t.Errorf("files = %+v", job.Files)
+	}
+	other, err := d.Job(op, []byte(`{"protocol":2}`))
+	if err != nil || other.Hash == job.Hash {
+		t.Errorf("hash does not follow the request: %v", err)
+	}
+	if d.Odoo.Hash != odooHash || len(d.Odoo.Files) != 1 {
+		t.Errorf("Job changed the odoo container")
 	}
 }
