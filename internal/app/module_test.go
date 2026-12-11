@@ -1,0 +1,395 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/remyz17/odooboat/internal/envspec"
+	"github.com/remyz17/odooboat/internal/runtime"
+)
+
+// fakeModule is a row of ir_module_module, with the modules it depends on.
+type fakeModule struct {
+	state, version string
+	depends        []string
+}
+
+// moduleSQL answers the module scripts from p.modules.
+func (p *pgFake) moduleSQL(call sqlCall) (string, int, bool) {
+	switch call.script {
+	case moduleStatesScript:
+		wanted := strings.Split(call.vars["modules"], ",")
+		type row struct {
+			Name    string `json:"name"`
+			State   string `json:"state"`
+			Version string `json:"version"`
+		}
+		rows := []row{}
+		for name, m := range p.modules {
+			if slices.Contains(wanted, name) || strings.HasPrefix(m.state, "to ") {
+				rows = append(rows, row{name, m.state, m.version})
+			}
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+		out, _ := json.Marshal(rows)
+		return string(out) + "\n", 0, true
+	case resetModuleStatesScript:
+		for _, m := range p.modules {
+			switch m.state {
+			case "to remove", "to upgrade":
+				m.state = "installed"
+			case "to install":
+				m.state = "uninstalled"
+			}
+		}
+		return "", 0, true
+	}
+	return "", 0, false
+}
+
+// moduleRequest decodes the request copied with a job.
+func moduleRequest(t *testing.T, files map[string][]byte) helperModuleRequest {
+	t.Helper()
+	var req helperModuleRequest
+	if err := json.Unmarshal(files[envspec.RunDir+"/"+envspec.RequestFile], &req); err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	return req
+}
+
+// moduleReport is a helper result as the module command prints it.
+func moduleReport(ok bool, modules []map[string]any, messages []map[string]any, failure map[string]any) string {
+	if modules == nil {
+		modules = []map[string]any{}
+	}
+	if messages == nil {
+		messages = []map[string]any{}
+	}
+	out, _ := json.Marshal(map[string]any{"protocol": 1, "ok": ok, "modules": modules, "messages": messages,
+		"messages_truncated": 0, "error": failure, "problems": []string{}})
+	return string(out) + "\n"
+}
+
+// moduleFixture is an environment that is up with database demo and a
+// helper that applies requests to the module table.
+type moduleFixture struct {
+	*lifecycleFixture
+	pg       *pgFake
+	requests []helperModuleRequest
+}
+
+func newModuleFixture(t *testing.T) *moduleFixture {
+	f := &moduleFixture{lifecycleFixture: newLifecycle(t, newResourceEngine(t), "")}
+	f.mustUp()
+	f.pg = f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+	f.pg.modules = map[string]*fakeModule{
+		"base": {state: "installed", version: "18.0.1.3"},
+		"sale": {state: "installed", version: "18.0.1.0"},
+		"crm":  {state: "uninstalled"},
+	}
+	f.pg.onScript = func(script string) {
+		if script == resetModuleStatesScript {
+			f.engine.calls = append(f.engine.calls, "sql reset")
+		}
+	}
+	f.engine.jobRun = func(_ runtime.ContainerSpec, files map[string][]byte) (string, string, int) {
+		req := moduleRequest(t, files)
+		f.requests = append(f.requests, req)
+		var reports []map[string]any
+		for _, name := range req.Modules {
+			m := f.pg.modules[name]
+			before := m.state
+			switch req.Action {
+			case ModuleActionInstall:
+				m.state, m.version = "installed", "18.0.1.0"
+			case ModuleActionUninstall:
+				m.state = "uninstalled"
+			}
+			reports = append(reports, map[string]any{"name": name, "requested": true, "before": before, "after": m.state,
+				"version_before": "18.0.1.0", "version_after": m.version, "outcome": "updated"})
+		}
+		messages := []map[string]any{{"level": "warning", "logger": "odoo.addons.sale.models", "module": "sale",
+			"message": "field defined twice", "traceback": "", "count": 2}}
+		return moduleReport(true, reports, messages, nil), "INFO loading\n", 0
+	}
+	return f
+}
+
+func (f *moduleFixture) run(ctx context.Context, action ModuleAction, db string, modules ...string) (ModuleResult, error) {
+	req := ModuleRequest{Selector: f.selector, Database: db, Modules: modules, Wait: WaitOptions{Policy: WaitFailFast}}
+	switch action {
+	case ModuleActionInstall:
+		return f.service.ModuleInstall(ctx, req)
+	case ModuleActionUninstall:
+		return f.service.ModuleUninstall(ctx, req)
+	}
+	return f.service.ModuleUpdate(ctx, req)
+}
+
+func (f *moduleFixture) odooName() string {
+	for name, c := range f.engine.containers {
+		if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RoleOdoo {
+			return name
+		}
+	}
+	f.t.Fatal("no odoo container")
+	return ""
+}
+
+func (f *moduleFixture) jobName() string {
+	for _, call := range f.engine.calls {
+		if name, ok := strings.CutPrefix(call, "create "); ok && strings.Contains(name, "-job-") {
+			return name
+		}
+	}
+	return ""
+}
+
+func TestModuleUpdate(t *testing.T) {
+	f := newModuleFixture(t)
+	odoo := f.odooName()
+	portBefore := f.engine.containers[odoo].Ports
+	r := &recorder{}
+	f.engine.calls = nil
+	result, err := f.service.ModuleUpdate(context.Background(), ModuleRequest{Selector: f.selector, Database: "demo",
+		Modules: []string{"sale"}, Wait: WaitOptions{Policy: WaitFailFast}, Reporter: r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := f.jobName()
+	want := []string{"stop " + odoo, "create " + job, "copy " + job, "start " + job, "remove " + job, "start " + odoo}
+	if !slices.Equal(f.engine.calls, want) {
+		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(f.engine.calls, "\n"), strings.Join(want, "\n"))
+	}
+	if len(f.requests) != 1 || f.requests[0].Action != ModuleActionUpdate || f.requests[0].Database != "demo" ||
+		!slices.Equal(f.requests[0].Modules, []string{"sale"}) || f.requests[0].Protocol != 1 || f.requests[0].Confirmed == nil {
+		t.Fatalf("requests = %+v", f.requests)
+	}
+	if !result.OK || !result.Ran || result.Database != "demo" || result.Action != ModuleActionUpdate {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(result.Modules) != 1 || result.Modules[0].Name != "sale" || result.Modules[0].Outcome != "updated" ||
+		result.Modules[0].VersionBefore != "18.0.1.0" {
+		t.Errorf("modules = %+v", result.Modules)
+	}
+	if len(result.Messages) != 1 || result.Messages[0].Count != 2 || result.Messages[0].Module != "sale" {
+		t.Errorf("messages = %+v", result.Messages)
+	}
+	after := f.engine.containers[odoo]
+	if result.URL != odooURL(*after) || result.URL == "" {
+		t.Errorf("url = %q, container %+v (ports before %v)", result.URL, after.Ports, portBefore)
+	}
+	var kinds []StepKind
+	for _, s := range started(r.all()) {
+		kinds = append(kinds, s.Kind)
+	}
+	for _, k := range []StepKind{StepStop, StepJob, StepStart, StepWait} {
+		if !slices.Contains(kinds, k) {
+			t.Errorf("step kinds %v lack %s", kinds, k)
+		}
+	}
+	if got := stepOutputs(r.all(), StreamStderr); got != "INFO loading\n" {
+		t.Errorf("job output = %q", got)
+	}
+}
+
+func TestModuleUpdateNotInstalled(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.calls = nil
+	_, err := f.run(context.Background(), ModuleActionUpdate, "demo", "crm")
+	if !errors.Is(err, ErrModule) || !strings.Contains(Hint(err), "odooboat module install crm") {
+		t.Fatalf("err = %v, hint %q", err, Hint(err))
+	}
+	if len(f.engine.calls) != 0 || len(f.requests) != 0 {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+func TestModuleInstallAllInstalled(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.calls = nil
+	result, err := f.run(context.Background(), ModuleActionInstall, "demo", "sale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.Ran || len(result.Modules) != 1 || result.Modules[0].Outcome != "unchanged" || result.URL == "" {
+		t.Errorf("result = %+v", result)
+	}
+	if len(f.engine.calls) != 0 {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+func TestModuleInstall(t *testing.T) {
+	f := newModuleFixture(t)
+	result, err := f.run(context.Background(), ModuleActionInstall, "demo", "sale", "crm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.requests[0].Modules, []string{"crm"}) {
+		t.Errorf("job modules = %v", f.requests[0].Modules)
+	}
+	var names []string
+	for _, m := range result.Modules {
+		names = append(names, m.Name+" "+m.Outcome)
+	}
+	if !slices.Equal(names, []string{"sale unchanged", "crm updated"}) {
+		t.Errorf("modules = %v", names)
+	}
+}
+
+func TestModuleUpdateFailed(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) {
+		return moduleReport(false, nil, nil, map[string]any{"type": "ParseError", "message": "bad field", "traceback": "Traceback..."}),
+			"ERROR boom\n", 1
+	}
+	f.engine.calls = nil
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrModule) || !strings.Contains(err.Error(), "ParseError") {
+		t.Fatalf("err = %v", err)
+	}
+	if !result.Ran || result.OK || result.Error == nil || result.Error.Type != "ParseError" || result.Error.Traceback != "Traceback..." {
+		t.Errorf("result = %+v", result)
+	}
+	if last := f.engine.calls[len(f.engine.calls)-1]; last != "start "+f.odooName() {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+func TestModuleUpdateNoResult(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) { return "", "Killed\n", 137 }
+	f.engine.calls = nil
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrModule) || !strings.Contains(err.Error(), "no readable result (exit 137)") {
+		t.Fatalf("err = %v", err)
+	}
+	if !result.Ran {
+		t.Error("Ran is false")
+	}
+	if f.engine.containers[f.odooName()].State != runtime.ContainerRunning {
+		t.Error("odoo was not started again")
+	}
+}
+
+func TestModuleUpdateInterrupted(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.jobBlock = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	f.engine.calls = nil
+	result, err := f.run(ctx, ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+	job, odoo := f.jobName(), f.odooName()
+	stop, remove := slices.Index(f.engine.calls, "stop "+job), slices.Index(f.engine.calls, "remove "+job)
+	reset, start := slices.Index(f.engine.calls, "sql reset"), slices.Index(f.engine.calls, "start "+odoo)
+	if stop < 0 || remove < stop || reset < remove || start < reset {
+		t.Fatalf("calls = %v", f.engine.calls)
+	}
+	if _, ok := f.engine.containers[job]; ok {
+		t.Error("job container left")
+	}
+	if f.engine.containers[odoo].State != runtime.ContainerRunning {
+		t.Error("odoo not running")
+	}
+	if !result.Ran || len(result.Modules) != 1 || result.Modules[0].After != "installed" {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestModuleTransientReset(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["stock"] = &fakeModule{state: "to upgrade", version: "18.0.1.0"}
+	f.engine.calls = nil
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset, stop := slices.Index(f.engine.calls, "sql reset"), slices.Index(f.engine.calls, "stop "+f.odooName())
+	if reset < 0 || stop < reset {
+		t.Fatalf("calls = %v", f.engine.calls)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "stock") {
+		t.Errorf("warnings = %q", result.Warnings)
+	}
+	if f.pg.modules["stock"].state != "installed" {
+		t.Errorf("stock is %s", f.pg.modules["stock"].state)
+	}
+}
+
+func TestModuleConfigDrift(t *testing.T) {
+	f := newModuleFixture(t)
+	f.rewrite("    options:\n      limit_time_real: \"240\"\n")
+	f.engine.calls = nil
+	_, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrConflict) || !strings.Contains(Hint(err), "odooboat up") {
+		t.Fatalf("err = %v, hint %q", err, Hint(err))
+	}
+	if len(f.engine.calls) != 0 {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+func TestModuleReservedDatabase(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.dbs["ob-test-x"] = odooDatabase("18.0.1.3")
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "ob-test-x", "sale"); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "nope", "sale"); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("missing database: err = %v", err)
+	}
+}
+
+func TestModuleDedupe(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["stock"] = &fakeModule{state: "installed", version: "18.0.1.0"}
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale", "stock", "sale"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.requests[0].Modules, []string{"sale", "stock"}) {
+		t.Errorf("modules = %v", f.requests[0].Modules)
+	}
+}
+
+func TestModuleInvalidNames(t *testing.T) {
+	f := newModuleFixture(t)
+	for _, modules := range [][]string{nil, {"Sale"}, {"sale-x"}} {
+		if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", modules...); !errors.Is(err, ErrModule) {
+			t.Errorf("%v: err = %v", modules, err)
+		}
+	}
+}
+
+func TestModuleNotRunning(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.containers[f.odooName()].State = runtime.ContainerExited
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale"); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestModuleNotReadyAfterJob(t *testing.T) {
+	f := newModuleFixture(t)
+	run := f.engine.jobRun
+	f.engine.jobRun = func(spec runtime.ContainerSpec, files map[string][]byte) (string, string, int) {
+		f.engine.exitOnStart = runtime.RoleOdoo
+		return run(spec, files)
+	}
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrNotReady) {
+		t.Fatalf("err = %v", err)
+	}
+	if !result.Ran {
+		t.Error("Ran is false")
+	}
+}

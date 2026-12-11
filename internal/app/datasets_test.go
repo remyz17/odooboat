@@ -100,6 +100,8 @@ type pgFake struct {
 	dumpFail, manifestFail bool
 	// tarExit is the exit code of tar -c (1: a file changed while read).
 	tarExit int
+	// modules is the ir_module_module table every database shares.
+	modules map[string]*fakeModule
 }
 
 type adaptCall struct {
@@ -274,6 +276,9 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		if !ok || !d.allowConnections {
 			return "psql: error: FATAL: database \"" + call.db + "\" does not exist or does not allow connections\n", 2
 		}
+	}
+	if out, code, ok := p.moduleSQL(call); ok {
+		return out, code
 	}
 	if strings.HasPrefix(call.db, "ob-restore-") && strings.HasPrefix(call.script, "\\restrict ") {
 		return p.load(call.db, call.script)
