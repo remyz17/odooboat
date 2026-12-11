@@ -1,0 +1,8 @@
+demo  ✗ update failed
+  url    http://127.0.0.1:54321
+  sale   failed   installed
+  12 more distinct messages were dropped; -o json has the 200 kept
+  error ParseError: while parsing views.xml:3
+    Traceback (most recent call last):
+      File "loading.py", line 9
+    odoo.tools.convert.ParseError: while parsing views.xml:3
