@@ -39,6 +39,30 @@ func (p *pgFake) moduleSQL(call sqlCall) (string, int, bool) {
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 		out, _ := json.Marshal(rows)
 		return string(out) + "\n", 0, true
+	case dependentsScript:
+		wanted := strings.Split(call.vars["modules"], ",")
+		found := map[string]bool{}
+		for changed := true; changed; {
+			changed = false
+			for name, m := range p.modules {
+				if found[name] || slices.Contains(wanted, name) || m.state == "uninstalled" || m.state == "uninstallable" || m.state == "to remove" {
+					continue
+				}
+				for _, dep := range m.depends {
+					if slices.Contains(wanted, dep) || found[dep] {
+						found[name], changed = true, true
+						break
+					}
+				}
+			}
+		}
+		names := []string{}
+		for name := range found {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		out, _ := json.Marshal(names)
+		return string(out) + "\n", 0, true
 	case resetModuleStatesScript:
 		for _, m := range p.modules {
 			switch m.state {
@@ -391,5 +415,87 @@ func TestModuleNotReadyAfterJob(t *testing.T) {
 	}
 	if !result.Ran {
 		t.Error("Ran is false")
+	}
+}
+
+func (f *moduleFixture) uninstall(confirm func(context.Context, string) (bool, error), modules ...string) (ModuleResult, error) {
+	return f.service.ModuleUninstall(context.Background(), ModuleRequest{Selector: f.selector, Database: "demo", Modules: modules,
+		Wait: WaitOptions{Policy: WaitFailFast}, Confirm: confirm})
+}
+
+func TestModuleUninstall(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["a"] = &fakeModule{state: "installed", version: "18.0.1.0"}
+	f.pg.modules["b"] = &fakeModule{state: "installed", version: "18.0.1.0", depends: []string{"a"}}
+	var asked []string
+	result, err := f.uninstall(func(_ context.Context, q string) (bool, error) {
+		asked = append(asked, q)
+		return true, nil
+	}, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(asked, []string{"Uninstall a and their dependents b? Their data is deleted."}) {
+		t.Errorf("asked %q", asked)
+	}
+	if !slices.Equal(f.requests[0].Confirmed, []string{"a", "b"}) || !slices.Equal(f.requests[0].Modules, []string{"a"}) {
+		t.Errorf("request = %+v", f.requests[0])
+	}
+	if !result.OK || len(result.Modules) == 0 || result.Modules[0].After != "uninstalled" {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestModuleUninstallQuestionWithoutDependents(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["a"] = &fakeModule{state: "installed", version: "18.0.1.0"}
+	var asked string
+	if _, err := f.uninstall(func(_ context.Context, q string) (bool, error) { asked = q; return true, nil }, "a", "sale"); err != nil {
+		t.Fatal(err)
+	}
+	if asked != "Uninstall a, sale? Their data is deleted." {
+		t.Errorf("asked %q", asked)
+	}
+}
+
+func TestModuleUninstallRefused(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.calls = nil
+	_, err := f.uninstall(func(context.Context, string) (bool, error) { return false, nil }, "sale")
+	if !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := f.uninstall(nil, "sale"); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("nil confirm: err = %v", err)
+	}
+	if len(f.engine.calls) != 0 || len(f.requests) != 0 {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+func TestModuleUninstallBase(t *testing.T) {
+	f := newModuleFixture(t)
+	r := &recorder{}
+	calls := len(f.pg.calls)
+	_, err := f.service.ModuleUninstall(context.Background(), ModuleRequest{Selector: f.selector, Modules: []string{"sale", "base"},
+		Wait: WaitOptions{Policy: WaitFailFast}, Reporter: r, Confirm: func(context.Context, string) (bool, error) { return true, nil }})
+	if !errors.Is(err, ErrModule) || !strings.Contains(err.Error(), "base cannot be uninstalled") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.pg.calls) != calls || len(r.all()) != 0 {
+		t.Errorf("work done before the refusal: %d sql calls, events %v", len(f.pg.calls)-calls, r.all())
+	}
+}
+
+func TestModuleUninstallNotInstalled(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.calls = nil
+	asked := false
+	result, err := f.uninstall(func(context.Context, string) (bool, error) { asked = true; return true, nil }, "crm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked || len(f.engine.calls) != 0 || !result.OK || result.Modules[0].Outcome != "unchanged" {
+		t.Errorf("asked %v, calls %v, result %+v", asked, f.engine.calls, result)
 	}
 }
