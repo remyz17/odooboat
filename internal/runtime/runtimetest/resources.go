@@ -360,6 +360,58 @@ func testNetworkAndVolume(t *testing.T, connect Factory) {
 	}
 }
 
+// A fixed host port is published as given, and a port already held, by a
+// container or a host process, fails the start instead of moving elsewhere.
+func testFixedPort(t *testing.T, connect Factory) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	engine := connect(ctx, t)
+	defer engine.Close()
+	requireCapabilities(t, engine, runtime.CapPortPublishFixed)
+	f := newFixture(ctx, t, engine)
+
+	port := freePort(t)
+	binding := []runtime.PortBinding{{ContainerPort: 8080, HostIP: "127.0.0.1", HostPort: port}}
+	server := f.container("fixed", "", nil, binding, "sh", "-c", "while true; do echo hello | nc -l -p 8080; done")
+	if err := f.containers.StartContainer(ctx, server); err != nil {
+		t.Fatal(err)
+	}
+	info := f.waitState(server, runtime.ContainerRunning)
+	if len(info.Ports) != 1 || info.Ports[0].HostPort != port {
+		t.Fatalf("published ports = %+v, want host port %d", info.Ports, port)
+	}
+	if err := dialEventually(ctx, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err != nil {
+		t.Fatalf("fixed port %d: %v", port, err)
+	}
+
+	taken := f.container("taken", "", nil, binding, "sleep", "300")
+	if err := f.containers.StartContainer(ctx, taken); err == nil {
+		t.Fatalf("a second container started on host port %d", port)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	held := listener.Addr().(*net.TCPAddr).Port
+	process := f.container("process", "", nil, []runtime.PortBinding{{ContainerPort: 8080, HostIP: "127.0.0.1", HostPort: held}}, "sleep", "300")
+	if err := f.containers.StartContainer(ctx, process); err == nil {
+		t.Fatalf("a container started on host port %d, held by a host process", held)
+	}
+}
+
+// freePort returns a host port that was free a moment ago.
+func freePort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
 func dialEventually(ctx context.Context, address string) error {
 	var last error
 	for i := 0; i < 50; i++ {

@@ -172,6 +172,16 @@ func resolveSources(sources Sources, patch InvocationPatch) (Result, error) {
 	cfg.Database = ResolvedDatabase{Name: database.value, Create: resolveDatabaseCreate(create.value)}
 	prov.markSecret(FieldDatabaseCreate)
 
+	port := &scalarBuilder[int]{prov: prov, field: FieldHTTPPort}
+	port.apply(new(int), SourceRef{Kind: SourceDefault, Field: FieldHTTPPort})
+	if envOverlay != nil {
+		port.apply(envOverlay.HTTPPort, envRef.ref(envPrefix+".httpPort"))
+	}
+	if localEnvOverlay != nil {
+		port.apply(localEnvOverlay.HTTPPort, localRef.ref(envPrefix+".httpPort"))
+	}
+	cfg.HTTPPort = port.value
+
 	cfg.Unsupported = []Dimension{}
 	if seriesKnown {
 		if dims := entry.Unsupported(cfg.Python, cfg.Postgres); dims != nil {

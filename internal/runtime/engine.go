@@ -39,8 +39,12 @@ const (
 	CapContainerCopy Capability = "container.copy"
 	// CapPortPublish: a container port can be published on a host address,
 	// with the engine choosing the port (ADR 0009 §6).
-	CapPortPublish    Capability = "port.publish"
-	CapEngineIdentity Capability = "engine.identity"
+	CapPortPublish Capability = "port.publish"
+	// CapPortPublishFixed: a container port can be published on a given host
+	// port, and starting a container whose port is held fails instead of
+	// publishing elsewhere (ADR 0009 A1).
+	CapPortPublishFixed Capability = "port.publish.fixed"
+	CapEngineIdentity   Capability = "engine.identity"
 )
 
 // Capabilities is the set of guarantees an adapter declares for a connection.

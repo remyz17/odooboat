@@ -73,7 +73,7 @@ var lifecycleCapabilities = runtime.Capabilities{
 	runtime.CapEngineIdentity, runtime.CapImageBuild, runtime.CapImagePull, runtime.CapImageNoImplicitPull,
 	runtime.CapLabelsContainer, runtime.CapLabelsVolume, runtime.CapLabelsNetwork, runtime.CapLabelsFilter,
 	runtime.CapNetworkPrivate, runtime.CapNetworkNames, runtime.CapVolumePersistent, runtime.CapMountBind,
-	runtime.CapContainerExitStatus, runtime.CapContainerCopy, runtime.CapPortPublish,
+	runtime.CapContainerExitStatus, runtime.CapContainerCopy, runtime.CapPortPublish, runtime.CapPortPublishFixed,
 }
 
 // accessCapabilities adds what logs and sessions need (ADR 0010 §8).
@@ -162,7 +162,9 @@ func (e *resourceEngine) CreateContainer(_ context.Context, spec runtime.Contain
 	id := fmt.Sprintf("c%d", e.nextID)
 	var ports []runtime.PortBinding
 	for _, p := range spec.Ports {
-		p.HostPort = 40000 + e.nextID
+		if p.HostPort == 0 {
+			p.HostPort = 40000 + e.nextID
+		}
 		ports = append(ports, p)
 	}
 	e.containers[spec.Name] = &runtime.ContainerInfo{ID: id, Name: spec.Name, ImageID: spec.Image, Labels: spec.Labels,
@@ -603,6 +605,60 @@ func TestUpRequiresCapabilitiesBeforeBuilding(t *testing.T) {
 	_, err := newLifecycle(t, engine, "").up(false)
 	if !errors.Is(err, ErrRuntimeUnsupported) || !strings.Contains(err.Error(), "container.copy") || engine.builds != 0 {
 		t.Fatalf("err = %v (builds %d)", err, engine.builds)
+	}
+}
+
+const fixedPort = "environments:\n  default:\n    httpPort: 18069\n"
+
+func TestUpPublishesTheConfiguredPort(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), fixedPort)
+	result := f.mustUp()
+	if result.URL != "http://127.0.0.1:18069" {
+		t.Fatalf("url = %q", result.URL)
+	}
+
+	engine := newResourceEngine(t)
+	engine.capabilities = slices.DeleteFunc(slices.Clone(lifecycleCapabilities), func(c runtime.Capability) bool { return c == runtime.CapPortPublishFixed })
+	if _, err := newLifecycle(t, engine, fixedPort).up(false); !errors.Is(err, ErrRuntimeUnsupported) || !strings.Contains(err.Error(), "port.publish.fixed") {
+		t.Fatalf("without port.publish.fixed: %v", err)
+	}
+	if _, err := newLifecycle(t, engine, "").up(false); err != nil {
+		t.Fatalf("an engine-chosen port needs no port.publish.fixed: %v", err)
+	}
+}
+
+// Another environment running on the port refuses up before any change;
+// once it stops, the port is free again.
+func TestUpRefusesAPortHeldByAnotherEnvironment(t *testing.T) {
+	engine := newResourceEngine(t)
+	holder := newLifecycle(t, engine, fixedPort)
+	held := holder.mustUp()
+	engine.calls = nil
+
+	f := newLifecycle(t, engine, fixedPort)
+	_, err := f.up(false)
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), `host port 18069 is used by environment "default" of project "demo"`) {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(Hint(err), "httpPort") || len(engine.calls) != 0 || engine.builds != 1 {
+		t.Fatalf("hint %q, calls %q, builds %d", Hint(err), engine.calls, engine.builds)
+	}
+
+	engine.containers[holder.name(held, runtime.RoleOdoo)].State = runtime.ContainerExited
+	if _, err := f.up(false); err != nil {
+		t.Fatalf("after the holder stopped: %v", err)
+	}
+}
+
+func TestStartHintsAFixedPort(t *testing.T) {
+	engine := newResourceEngine(t)
+	engine.failures = map[string]error{"start": errors.New("port is already allocated")}
+	err := startContainer(context.Background(), engine, "c1", []runtime.PortBinding{{ContainerPort: 8069, HostPort: 18069}})
+	if !strings.Contains(err.Error(), "port is already allocated") || !strings.Contains(Hint(err), "host port 18069") {
+		t.Fatalf("err = %v, hint %q", err, Hint(err))
+	}
+	if err := startContainer(context.Background(), engine, "c1", []runtime.PortBinding{{ContainerPort: 8069}}); Hint(err) != "" {
+		t.Fatalf("an engine-chosen port is hinted: %q", Hint(err))
 	}
 }
 

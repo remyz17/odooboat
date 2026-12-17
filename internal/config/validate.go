@@ -136,6 +136,7 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 		validateOdoo(c, ref, prefix+".odoo", overlay.Odoo)
 		validatePythonPackages(c, ref, prefix+".pythonPackages", overlay.PythonPackages)
 		validateDatabase(c, ref, prefix+".database", overlay.Database)
+		validateHTTPPort(c, ref, prefix+".httpPort", overlay.HTTPPort)
 	}
 	return c.err()
 }
@@ -204,8 +205,18 @@ func validateLocalDocument(doc *loaded[LocalDocument]) error {
 			validateSource(c, ref, prefix+".odoo.source", overlay.Odoo.Source)
 		}
 		validateDatabase(c, ref, prefix+".database", overlay.Database)
+		validateHTTPPort(c, ref, prefix+".httpPort", overlay.HTTPPort)
 	}
 	return c.err()
+}
+
+// validateHTTPPort accepts 0, which lets the engine choose: a local document
+// uses it to undo a committed port that collides on one machine.
+func validateHTTPPort(c *collector, ref docRef, authored string, port *int) {
+	if port != nil && (*port < 0 || *port > 65535) {
+		c.addField(ErrAuthored, FieldHTTPPort, ref.ref(authored),
+			"httpPort must be a TCP port between 1 and 65535, or 0 to let the engine choose", strconv.Itoa(*port), "")
+	}
 }
 
 func validateVersion(c *collector, ref docRef, authored, value string) {

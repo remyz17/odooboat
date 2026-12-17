@@ -38,8 +38,8 @@ const (
 	Entrypoint   = "/opt/odooboat/bin/entrypoint"
 	PostgresData = "/var/lib/postgresql/data"
 
-	// HTTPPort is Odoo's port inside the container; the host port is chosen
-	// by the engine (ADR 0009 §6).
+	// HTTPPort is Odoo's port inside the container; the host port is
+	// httpPort, or chosen by the engine (ADR 0009 §6, A1).
 	HTTPPort = 8069
 	// HostAddress is where the Odoo port is published.
 	HostAddress  = "127.0.0.1"
@@ -185,7 +185,7 @@ func New(in Inputs) (Desired, error) {
 		Name: odooName, Image: in.Images.Odoo, Network: d.Network.Name,
 		Cmd:    []string{"odoo", "--config", path.Join(RunDir, ConfFile)},
 		Mounts: []runtime.Mount{{Kind: runtime.MountVolume, Source: odooData, Target: DataDir}},
-		Ports:  []runtime.PortBinding{{ContainerPort: HTTPPort, HostIP: HostAddress}},
+		Ports:  []runtime.PortBinding{{ContainerPort: HTTPPort, HostIP: HostAddress, HostPort: cfg.HTTPPort}},
 	}
 	src := cfg.Odoo.Source
 	if src.Mode == config.SourceModeMount {

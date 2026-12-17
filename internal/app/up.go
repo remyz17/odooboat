@@ -198,6 +198,9 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	if needsBindMounts(cfg) {
 		required = append(required, runtime.CapMountBind)
 	}
+	if cfg.HTTPPort != 0 {
+		required = append(required, runtime.CapPortPublishFixed)
+	}
 	if pull {
 		required = append(required, runtime.CapImagePull)
 	}
@@ -213,6 +216,9 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	// Cheap refusals first: incompatible data, then a missing server image,
 	// before anything is pulled or built.
 	if err := guardData(ctx, stores, identity, cfg.Postgres); err != nil {
+		return UpResult{}, err
+	}
+	if err := checkHostPort(ctx, stores.containers, identity, cfg.HTTPPort); err != nil {
 		return UpResult{}, err
 	}
 	var result UpResult
@@ -642,7 +648,7 @@ func applyStep(ctx context.Context, e lifecycleEngine, s step) error {
 	case ActionKept:
 		return nil
 	case ActionStarted:
-		return e.containers.StartContainer(ctx, s.existing)
+		return startContainer(ctx, e.containers, s.existing, s.container.Spec.Ports)
 	case ActionReplaced:
 		grace := odooStopGrace
 		if s.role == runtime.RolePostgres {
@@ -668,7 +674,53 @@ func applyStep(ctx context.Context, e lifecycleEngine, s step) error {
 			return err
 		}
 	}
-	return e.containers.StartContainer(ctx, id)
+	return startContainer(ctx, e.containers, id, s.container.Spec.Ports)
+}
+
+// checkHostPort refuses before any change when another odooboat environment
+// runs a container published on port (ADR 0009 A1). A host process holding
+// the port is found only when the engine refuses the start.
+func checkHostPort(ctx context.Context, containers runtime.ContainerStore, id envspec.Identity, port int) error {
+	if port == 0 {
+		return nil
+	}
+	listed, err := containers.ListContainers(ctx, runtime.LabelFilter{runtime.LabelRole: string(runtime.RoleOdoo)})
+	if err != nil {
+		return err
+	}
+	for _, c := range listed {
+		if c.State != runtime.ContainerRunning ||
+			!slices.ContainsFunc(c.Ports, func(p runtime.PortBinding) bool { return p.HostPort == port }) {
+			continue
+		}
+		o := runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership
+		if o.WorkspaceID == id.WorkspaceID && o.EnvironmentID == id.EnvironmentID {
+			continue
+		}
+		holder := "container " + c.Name
+		if o.DisplayEnvironment != "" {
+			holder = fmt.Sprintf("environment %q of project %q", o.DisplayEnvironment, o.DisplayProject)
+		}
+		return WithHint(fmt.Errorf("%w: host port %d is used by %s", ErrConflict, port, holder),
+			"run odooboat down for that environment, or set another httpPort")
+	}
+	return nil
+}
+
+// startContainer starts a container; when it publishes a fixed host port,
+// a failure is hinted as that port being held, the usual cause. The
+// engine's message, kept as is, says whether it is.
+func startContainer(ctx context.Context, containers runtime.ContainerStore, id string, ports []runtime.PortBinding) error {
+	err := containers.StartContainer(ctx, id)
+	if err == nil || ctx.Err() != nil || errors.Is(err, runtime.ErrNotFound) {
+		return err
+	}
+	for _, p := range ports {
+		if p.HostPort != 0 {
+			return WithHint(err, fmt.Sprintf("if host port %d is in use, free it or set another httpPort, then run odooboat up again", p.HostPort))
+		}
+	}
+	return err
 }
 
 // readinessProbe is the command executed in a container to test readiness.

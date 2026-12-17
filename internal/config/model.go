@@ -45,6 +45,7 @@ const (
 	FieldOdooEnterprise     FieldPath = "odoo.source.enterprise"
 	FieldDatabaseName       FieldPath = "database.name"
 	FieldDatabaseCreate     FieldPath = "database.create"
+	FieldHTTPPort           FieldPath = "httpPort"
 	// FieldUnsupported is derived from the resolved combination, never authored.
 	FieldUnsupported FieldPath = "unsupported"
 )
@@ -176,6 +177,9 @@ type EnvironmentOverlay struct {
 	PythonPackages    *[]string              `yaml:"pythonPackages"`
 	Odoo              *OdooSettings          `yaml:"odoo"`
 	Database          *DatabaseSettings      `yaml:"database"`
+	// HTTPPort exists only per environment: one port shared by every
+	// environment of a project would collide as soon as two run.
+	HTTPPort *int `yaml:"httpPort"`
 }
 
 type LocalDocument struct {
@@ -203,6 +207,7 @@ type LocalEnvironmentOverlay struct {
 	Addons            map[string]AddonSource `yaml:"addons"`
 	Odoo              *LocalOdooSettings     `yaml:"odoo"`
 	Database          *DatabaseSettings      `yaml:"database"`
+	HTTPPort          *int                   `yaml:"httpPort"`
 }
 
 // InvocationPatch holds only values explicitly provided for one invocation.
@@ -238,7 +243,10 @@ type ResolvedConfig struct {
 	PythonPackages    []string                  `yaml:"pythonPackages" json:"pythonPackages"`
 	Odoo              ResolvedOdoo              `yaml:"odoo" json:"odoo"`
 	Database          ResolvedDatabase          `yaml:"database" json:"database"`
-	Preferences       ResolvedPreferences       `yaml:"preferences" json:"preferences"`
+	// HTTPPort is the host port Odoo is published on; 0 lets the engine
+	// choose (ADR 0009 A1).
+	HTTPPort    int                 `yaml:"httpPort,omitempty" json:"httpPort,omitempty"`
+	Preferences ResolvedPreferences `yaml:"preferences" json:"preferences"`
 }
 
 type ResolvedRuntimeConnection struct {
@@ -358,6 +366,11 @@ func (c ResolvedConfig) Lookup(field FieldPath) (string, bool) {
 		return c.Database.Name, true
 	case FieldDatabaseCreate:
 		return c.Database.Create.describe(), true
+	case FieldHTTPPort:
+		if c.HTTPPort == 0 {
+			return "", true
+		}
+		return strconv.Itoa(c.HTTPPort), true
 	case FieldOdooCommunity:
 		return c.Odoo.Source.Community.describe(), true
 	case FieldOdooEnterprise:

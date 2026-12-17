@@ -350,7 +350,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 		}
 	}
 	start := t.start("", StepStart, odooSubject)
-	readyErr := stores.containers.StartContainer(rctx, odoo.ID)
+	readyErr := startContainer(rctx, stores.containers, odoo.ID, desired.Odoo.Spec.Ports)
 	if readyErr == nil {
 		wait := t.start(start.id(), StepWait, odooSubject)
 		readyErr = waitReady(rctx, stores.containers, &desired.Odoo, wait)

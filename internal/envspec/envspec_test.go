@@ -125,6 +125,7 @@ func TestSpecHash(t *testing.T) {
 		"community path": func(in *Inputs) {
 			in.Config.Odoo.Source.Community = &config.ResolvedSourceLocation{Path: "/elsewhere"}
 		},
+		"http port": func(in *Inputs) { in.Config.HTTPPort = 8069 },
 	}
 	for name, change := range changes {
 		in := inputs()

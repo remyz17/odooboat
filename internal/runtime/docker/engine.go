@@ -23,7 +23,7 @@ var capabilities = runtime.Capabilities{
 	runtime.CapEngineIdentity, runtime.CapImageBuild, runtime.CapImagePull, runtime.CapImageNoImplicitPull,
 	runtime.CapLabelsContainer, runtime.CapLabelsVolume, runtime.CapLabelsNetwork, runtime.CapLabelsFilter,
 	runtime.CapNetworkPrivate, runtime.CapNetworkNames, runtime.CapVolumePersistent, runtime.CapMountBind,
-	runtime.CapContainerExitStatus, runtime.CapContainerCopy, runtime.CapPortPublish,
+	runtime.CapContainerExitStatus, runtime.CapContainerCopy, runtime.CapPortPublish, runtime.CapPortPublishFixed,
 	runtime.CapLogsFollow, runtime.CapLogsFollowEnds, runtime.CapLogsBoundedSince, runtime.CapLogsSeparateStreams,
 	runtime.CapLogsSourceTimes, runtime.CapExecTTY, runtime.CapExecResize, runtime.CapExecSignal,
 	runtime.CapExecCancelConfirmed,

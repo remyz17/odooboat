@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -235,5 +236,56 @@ func TestPreferencesOutputAcceptsText(t *testing.T) {
 		if err != nil || prefs.Output != output {
 			t.Errorf("%s: preferences = %+v, %v", output, prefs, err)
 		}
+	}
+}
+
+func TestResolveHTTPPort(t *testing.T) {
+	dev := "environments:\n  dev:\n    httpPort: 8069\n"
+	for _, tc := range []struct {
+		name, project, local, env string
+		want                      int
+		winner                    SourceKind
+	}{
+		{name: "not authored", project: projectWith("", dev), want: 0, winner: SourceDefault},
+		{name: "another environment keeps the engine's choice", project: projectWith("", dev+"  staging: {}\n"),
+			env: "staging", want: 0, winner: SourceDefault},
+		{name: "environment overlay", project: projectWith("", dev), env: "dev", want: 8069, winner: SourceEnvironment},
+		{name: "local environment overlay wins", project: projectWith("", dev), env: "dev",
+			local: "schema: 1\nenvironments:\n  dev:\n    httpPort: 18069\n", want: 18069, winner: SourceLocal},
+		{name: "local 0 gives the choice back to the engine", project: projectWith("", dev), env: "dev",
+			local: "schema: 1\nenvironments:\n  dev:\n    httpPort: 0\n", want: 0, winner: SourceLocal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := resolveWithLocal(t, tc.project, tc.local, tc.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Config.HTTPPort != tc.want {
+				t.Errorf("httpPort = %d, want %d", result.Config.HTTPPort, tc.want)
+			}
+			if got := result.Provenance[FieldHTTPPort].Winner.Kind; got != tc.winner {
+				t.Errorf("provenance kind = %q, want %q", got, tc.winner)
+			}
+		})
+	}
+}
+
+func TestValidateHTTPPort(t *testing.T) {
+	for _, tc := range []struct {
+		name, project, local, want string
+		class                      error
+	}{
+		{name: "above range", project: projectWith("", "environments:\n  dev:\n    httpPort: 70000\n"),
+			want: ProjectFileName + ":8:5", class: ErrAuthored},
+		{name: "negative in local", project: projectWith("", ""), local: "schema: 1\nenvironments:\n  dev:\n    httpPort: -1\n",
+			want: LocalFileName + ":4:5", class: ErrAuthored},
+		{name: "project level is unknown", project: projectWith("  httpPort: 8069\n", ""), want: "httpPort", class: ErrDecode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := resolveWithLocal(t, tc.project, tc.local, "")
+			if !errors.Is(err, tc.class) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %v containing %q", err, tc.class, tc.want)
+			}
+		})
 	}
 }
