@@ -4,20 +4,20 @@
 schema: 1
 bases:
   "16.0":
-    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:6bedf777aaebf9907cc5b07a2096b55df4fc0903b3b1f2091446094ec2f22032
-    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:f3f54534b74134ac6ba57943f70c3e27ae6e1da3355382f5001af0765e1659c4
-    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:4bcc1864047ca6badeffc867b8fef6e2278d41ea105c4dce82beb76ed16cfd65
+    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:ee81b559967695f6c7b4ba835aaf15ad9da52adcbaf83d258a2303b01d4300bd
+    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:5445326cc084df4ebd2c620edf57467ebdfef8a71a5520b2549de0bf4e321bd3
+    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:47292cd8bdf77df368874fa858b1edbb579610429439448eb432d8b81d0b1ec9
   "17.0":
-    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:47322da3ec302ee0a9b6e34cd62de0d82b71242f0c888787377c0d7e0399afd8
-    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:fc353e28ae812b7233222f891ff4ccdcd1fed44bfb6881bca3b99027dcf90d4d
-    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:95250dc6a4561438e38742b0aaa055448ac50e710f36a06a97af0260cbcf513d
+    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:48f0d3d1b49c0846e4db07f938648faf6df3bff0adf44419953e6c0dc075e742
+    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:8c950dba8b0b4013a742b1d383eae85ca7fb4b9e38fd7afd0587dedd3770f472
+    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:120711e0ce50f69437e0eca3b992b9de89a4ef4d3e89cca34215be1d4aee4258
   "18.0":
-    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:bc84f0a8e9b4bdbd6a8b6e3c5d98e508cefcda1e873905c3b737a44617757978
-    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:d206c2147eefb3552390d08e5517b7306325b3daa86ed83a70804d29db170bca
-    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:90658d281afc1d00382a18b2ad4732fcdcdd592dab76776c4a6e15e16d0a1ceb
+    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:57017605ac2e5603e2091e2c399d1b805586824fe96d1b00e50e4ff037d6a3ac
+    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:4d65e62fc128ee410a96173cb6be3492c2543b0eec40cbf6a654bf3cc764a5d0
+    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:c91b29eac99933964531b0e7b2690db6525061adebbdabae38317b26b70a192d
   "19.0":
-    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:814f2f6242737c9ee87556f1a0ede4c3f6a3c30af77dd7362b6dacce803a0f38
-    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:5cfa032427f2b2ed25a23fe7ff6188cbc913ad5d2b7d989196f5f6c27b86c704
-    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:10e194accc080f631b09fa8dcc80926e75eac8e588849e92536682e77d1a8ea4
+    "3.10": ghcr.io/remyz17/odooboat/odoo@sha256:0446ec12f17bfabbf4c66dcf3c2b1243e703574a775c000b19489da66bcbad0e
+    "3.11": ghcr.io/remyz17/odooboat/odoo@sha256:863a92b76fe2bd0897c45e008b90b9aa6d48cb973338b658cdfb034e0994d0c2
+    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:8f76711a51036532d7e9583ad4735ef43cca40f809309607cd1658298fae0048
   "20.0":
-    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:1d5916eff4b7cb640909ec49b877cbc2539f0f6847f4852e93575d105f49849d
+    "3.12": ghcr.io/remyz17/odooboat/odoo@sha256:93445dbd6b60970662f3b1ed5e67dcef758ea15d8418c4b8c4c1ad3706025ddc
