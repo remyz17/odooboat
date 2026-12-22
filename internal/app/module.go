@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/remyz17/odooboat/internal/config"
 	"github.com/remyz17/odooboat/internal/envspec"
@@ -146,9 +145,6 @@ const resetModuleStatesScript = `UPDATE ir_module_module SET state = 'installed'
 UPDATE ir_module_module SET state = 'uninstalled' WHERE state = 'to install';
 `
 
-// restartTimeout bounds starting odoo again after an interruption.
-var restartTimeout = func() time.Duration { return odooReadyTimeout + 30*time.Second }
-
 func (s WorkspaceService) ModuleInstall(ctx context.Context, req ModuleRequest) (ModuleResult, error) {
 	return s.runModules(ctx, ModuleActionInstall, OperationModuleInstall, req)
 }
@@ -209,41 +205,12 @@ func (s WorkspaceService) runModules(ctx context.Context, action ModuleAction, o
 
 func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, action ModuleAction, modules []string,
 	req ModuleRequest, t *tracker, result *ModuleResult) error {
-	cfg := env.Config
-	in, err := resolveLifecycle(cfg)
+	je, err := s.openJobEnvironment(ctx, env, "module", t)
 	if err != nil {
 		return err
 	}
-	required := []runtime.Capability{
-		runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerCopy, runtime.CapContainerExitStatus,
-		runtime.CapLogsFollow, runtime.CapLogsFollowEnds, runtime.CapLogsSeparateStreams,
-	}
-	if needsBindMounts(cfg) {
-		required = append(required, runtime.CapMountBind)
-	}
-	stores, err := lifecycleStores(env, required...)
-	if err != nil {
-		return err
-	}
-	b, err := boundFromLocked(env)
-	if err != nil {
-		return err
-	}
-	if _, err := removeLeftoverJobs(ctx, stores.containers, env.WorkspaceID, env.Binding.ID, t); err != nil {
-		return err
-	}
-	pg, err := b.running(ctx, runtime.RolePostgres)
-	if err != nil {
-		return err
-	}
-	odoo, err := b.running(ctx, runtime.RoleOdoo)
-	if err != nil {
-		return err
-	}
-	if err := b.requireHelperCommand(ctx, odoo, "module"); err != nil {
-		return err
-	}
-	db, err := b.moduleDatabase(ctx, pg, req)
+	b, pg, odoo := je.b, je.pg, je.odoo
+	db, err := b.moduleDatabase(ctx, pg, req.Database, req.Reporter, false)
 	if err != nil {
 		return err
 	}
@@ -293,105 +260,38 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 		}
 	}
 
-	// The job runs what the stopped server runs, or nothing (plan ruling 2).
-	desired, err := envspec.New(envspec.Inputs{
-		Config: cfg,
-		Identity: envspec.Identity{WorkspaceID: env.WorkspaceID, EnvironmentID: env.Binding.ID, Project: cfg.ProjectName,
-			Environment: env.Name, OperationID: env.OperationID, Version: s.version},
-		Images:         envspec.Images{Odoo: odoo.ImageID, Postgres: pg.ImageID},
-		MasterPassword: in.masterPassword, Configured: in.configured,
-	})
-	if err != nil {
-		return err
-	}
-	if claim := runtime.DecodeOwnership(runtime.ResourceContainer, odoo.Labels); claim.Ownership.Spec != desired.Odoo.Hash {
-		return WithHint(fmt.Errorf("%w: the odoo container of environment %q does not run the current configuration",
-			ErrConflict, env.Name), "run odooboat up to apply the configuration, then retry")
-	}
-	request, err := json.Marshal(helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
+	desired, job, err := s.jobFor(je, "module", helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
 		Modules: pending, Confirmed: confirmed})
 	if err != nil {
 		return err
 	}
-	job, err := desired.Job(env.OperationID, request)
-	if err != nil {
-		return err
-	}
-
-	odooSubject := resourceSubject(runtime.ResourceContainer, odoo.Name, runtime.RoleOdoo)
-	stop := t.start("", StepStop, odooSubject)
-	stopErr := ignoreNotFound(stores.containers.StopContainer(ctx, odoo.ID, odooStopGrace))
-	stop.finish(ctx, stopErr)
-
-	var out jobOutput
-	var jobErr error
-	reported := false
-	if stopErr == nil {
-		run := t.start("", StepJob, Subject{Kind: ResourceModules, Name: string(action) + " " + strings.Join(pending, ",")})
-		out, jobErr = runJob(ctx, stores.containers, job, run)
-		if jobErr == nil {
-			result.Ran = true
-			reported, jobErr = applyModuleReport(result, action, out, modules, unchanged)
-		}
-		run.finish(ctx, jobErr)
-	}
-
-	// Odoo starts again whatever happened, on a context the interruption
-	// does not end (ADR 0013 §3 step 5, §8).
-	interrupted := ctx.Err() != nil
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
-	defer cancel()
-	// A helper that reported caught its own failure and Odoo reset the
-	// states; one that died, was stopped, or could not be followed may
-	// have left them transient, and the start would resume its work
-	// (A1.1).
-	readBack := stopErr == nil && !reported
-	if readBack {
-		result.Ran = true
-		if _, err := b.runSQL(rctx, pg, db, resetModuleStatesScript, nil); err != nil {
-			result.Problems = append(result.Problems, "resetting transient module states: "+err.Error())
-		}
-	}
-	start := t.start("", StepStart, odooSubject)
-	readyErr := startContainer(rctx, stores.containers, odoo.ID, desired.Odoo.Spec.Ports)
-	if readyErr == nil {
-		wait := t.start(start.id(), StepWait, odooSubject)
-		readyErr = waitReady(rctx, stores.containers, &desired.Odoo, wait)
-		wait.finish(rctx, readyErr)
-	}
-	start.finish(rctx, readyErr)
-	if info, err := stores.containers.InspectContainer(rctx, odoo.ID); err == nil {
-		result.URL = odooURL(info)
-	}
-
-	if readBack {
+	run := je.runStopped(ctx, desired, job, db, Subject{Kind: ResourceModules, Name: string(action) + " " + strings.Join(pending, ",")}, t,
+		func(out jobOutput) (bool, error) { return applyModuleReport(result, action, out, modules, unchanged) })
+	result.Ran, result.URL = run.Ran, run.URL
+	result.Problems = append(result.Problems, run.Problems...)
+	if run.ReadBack {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
+		defer cancel()
 		if after, err := b.moduleStates(rctx, pg, db, modules); err == nil {
 			result.Modules = readBackReports(action, modules, known, after)
 		}
 	}
-	if interrupted {
-		if readyErr != nil {
-			result.Problems = append(result.Problems, readyErr.Error())
-		}
-		return ctx.Err()
-	}
-	switch {
-	case readyErr != nil:
-		return readyErr
-	case stopErr != nil:
-		return stopErr
-	}
-	return jobErr
+	return run.Err
 }
 
 // moduleDatabase chooses the dataset (ADR 0012 §2) and checks it can take a
-// module operation: not reserved, present, ready, and of this series.
-func (b boundEnvironment) moduleDatabase(ctx context.Context, pg runtime.ContainerInfo, req ModuleRequest) (string, error) {
-	db, err := b.database(ctx, req.Database, false, Session{Reporter: req.Reporter})
+// module operation: not reserved, present, ready, and of this series. With
+// throwaway, a kept ob-test- dataset is accepted too (ADR 0014 §3).
+func (b boundEnvironment) moduleDatabase(ctx context.Context, pg runtime.ContainerInfo, name string, reporter Reporter,
+	throwaway bool) (string, error) {
+	db, err := b.database(ctx, name, false, Session{Reporter: reporter})
 	if err != nil {
 		return "", err
 	}
-	if prefix := config.ReservedDatabasePrefix(db); prefix != "" {
+	want := DatasetReady
+	if throwaway && strings.HasPrefix(db, throwawayPrefix) {
+		want = DatasetThrowaway
+	} else if prefix := config.ReservedDatabasePrefix(db); prefix != "" {
 		return "", fmt.Errorf("%w: %q starts with the reserved prefix %q", ErrDatabase, db, prefix)
 	}
 	dbs, err := b.listDatabases(ctx, pg)
@@ -403,7 +303,7 @@ func (b boundEnvironment) moduleDatabase(ctx context.Context, pg runtime.Contain
 		return "", WithHint(fmt.Errorf("%w: environment %q has no database %q", ErrDatabase, b.cfg.EnvironmentName, db),
 			"odooboat db list")
 	}
-	if state := datasetState(dbs[i]); state != DatasetReady {
+	if state := datasetState(dbs[i]); state != want || dbs[i].Owner == envspec.StagingRole {
 		return "", WithHint(fmt.Errorf("%w: database %q is %s, not ready", ErrDatabase, db, state), "odooboat db list")
 	}
 	return db, b.checkSeries(ctx, db)

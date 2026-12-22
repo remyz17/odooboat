@@ -221,17 +221,17 @@ func ownershipLabels(id Identity, kind runtime.ResourceType, role runtime.Role, 
 	}.Labels(kind)
 }
 
-// JobCmd runs the helper's module command on the request copied with the
-// job (ADR 0013 §5).
-func JobCmd() []string {
-	return []string{"python", "-I", HelperPath, "module", "--config", path.Join(RunDir, ConfFile),
+// JobCmd runs a helper command, module or test, on the request copied with
+// the job (ADR 0013 §5, ADR 0014 §4).
+func JobCmd(command string) []string {
+	return []string{"python", "-I", HelperPath, command, "--config", path.Join(RunDir, ConfFile),
 		"--request", path.Join(RunDir, RequestFile)}
 }
 
-// Job derives the job container of operation operationID from the Odoo
-// container, so that the two cannot drift: same image, mounts, volume,
+// Job derives the job container that runs the helper's command for
+// operation operationID from the Odoo container, so that the two cannot drift: same image, mounts, volume,
 // network and odoo.conf, no published port (ADR 0013 §3).
-func (d Desired) Job(operationID string, request []byte) (Container, error) {
+func (d Desired) Job(command, operationID string, request []byte) (Container, error) {
 	id := d.identity
 	id.OperationID = operationID
 	name, err := runtime.JobName(id.Project, id.Environment, id.EnvironmentID, operationID)
@@ -241,7 +241,7 @@ func (d Desired) Job(operationID string, request []byte) (Container, error) {
 	odoo := d.Odoo.Spec
 	spec := runtime.ContainerSpec{
 		Name: name, Image: odoo.Image, User: odoo.User, Network: odoo.Network,
-		Env: slices.Clone(odoo.Env), Mounts: slices.Clone(odoo.Mounts), Cmd: JobCmd(),
+		Env: slices.Clone(odoo.Env), Mounts: slices.Clone(odoo.Mounts), Cmd: JobCmd(command),
 	}
 	files := append(slices.Clone(d.Odoo.Files), File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request})
 	job := Container{Role: runtime.RoleJob, Spec: spec, Files: files}

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -170,4 +171,154 @@ func (b boundEnvironment) requireHelperCommand(ctx context.Context, odoo runtime
 			"run odooboat up to rebuild the environment image, then retry")
 	}
 	return fmt.Errorf("%w: the helper exited %d: %s", ErrModule, result.ExitCode, strings.TrimSpace(stderr.String()))
+}
+
+// jobEnvironment is a running environment ready for a job, under its lock.
+type jobEnvironment struct {
+	env      LockedEnvironment
+	b        boundEnvironment
+	in       lifecycleInputs
+	stores   lifecycleEngine
+	pg, odoo runtime.ContainerInfo
+}
+
+// openJobEnvironment checks what the job of a helper command needs, and
+// removes the jobs of runs that died.
+func (s WorkspaceService) openJobEnvironment(ctx context.Context, env LockedEnvironment, command string, t *tracker) (jobEnvironment, error) {
+	je := jobEnvironment{env: env}
+	var err error
+	if je.in, err = resolveLifecycle(env.Config); err != nil {
+		return je, err
+	}
+	required := []runtime.Capability{
+		runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerCopy, runtime.CapContainerExitStatus,
+		runtime.CapLogsFollow, runtime.CapLogsFollowEnds, runtime.CapLogsSeparateStreams,
+	}
+	if needsBindMounts(env.Config) {
+		required = append(required, runtime.CapMountBind)
+	}
+	if je.stores, err = lifecycleStores(env, required...); err != nil {
+		return je, err
+	}
+	if je.b, err = boundFromLocked(env); err != nil {
+		return je, err
+	}
+	if _, err = removeLeftoverJobs(ctx, je.stores.containers, env.WorkspaceID, env.Binding.ID, t); err != nil {
+		return je, err
+	}
+	if je.pg, err = je.b.running(ctx, runtime.RolePostgres); err != nil {
+		return je, err
+	}
+	if je.odoo, err = je.b.running(ctx, runtime.RoleOdoo); err != nil {
+		return je, err
+	}
+	return je, je.b.requireHelperCommand(ctx, je.odoo, command)
+}
+
+// jobFor derives the job that runs command on request. The job runs what
+// the running server runs, or nothing (ADR 0013 A2.2).
+func (s WorkspaceService) jobFor(je jobEnvironment, command string, request any) (envspec.Desired, envspec.Container, error) {
+	env, cfg := je.env, je.env.Config
+	desired, err := envspec.New(envspec.Inputs{
+		Config: cfg,
+		Identity: envspec.Identity{WorkspaceID: env.WorkspaceID, EnvironmentID: env.Binding.ID, Project: cfg.ProjectName,
+			Environment: env.Name, OperationID: env.OperationID, Version: s.version},
+		Images:         envspec.Images{Odoo: je.odoo.ImageID, Postgres: je.pg.ImageID},
+		MasterPassword: je.in.masterPassword, Configured: je.in.configured,
+	})
+	if err != nil {
+		return envspec.Desired{}, envspec.Container{}, err
+	}
+	if claim := runtime.DecodeOwnership(runtime.ResourceContainer, je.odoo.Labels); claim.Ownership.Spec != desired.Odoo.Hash {
+		return envspec.Desired{}, envspec.Container{}, WithHint(fmt.Errorf(
+			"%w: the odoo container of environment %q does not run the current configuration", ErrConflict, env.Name),
+			"run odooboat up to apply the configuration, then retry")
+	}
+	content, err := json.Marshal(request)
+	if err != nil {
+		return envspec.Desired{}, envspec.Container{}, err
+	}
+	job, err := desired.Job(command, env.OperationID, content)
+	return desired, job, err
+}
+
+// restartTimeout bounds starting odoo again after an interruption.
+var restartTimeout = func() time.Duration { return odooReadyTimeout + 30*time.Second }
+
+// stoppedRun is what a job that ran with odoo stopped gave.
+type stoppedRun struct {
+	// Ran is set once the job ran, or may have. ReadBack is set when it
+	// gave no result: only the database says what it did.
+	Ran, ReadBack bool
+	URL           string
+	Problems      []string
+	// Err follows ADR 0013 A2.4: an interruption, then a server that is
+	// not ready, then the job's own error.
+	Err error
+}
+
+// runStopped runs job on database db with odoo stopped, then starts odoo
+// again and waits for it, whatever happened. report reads the job's output
+// and returns whether the helper reported, and the error of the run.
+func (je jobEnvironment) runStopped(ctx context.Context, desired envspec.Desired, job envspec.Container, db string,
+	subject Subject, t *tracker, report func(jobOutput) (bool, error)) stoppedRun {
+	var result stoppedRun
+	containers := je.stores.containers
+	odooSubject := resourceSubject(runtime.ResourceContainer, je.odoo.Name, runtime.RoleOdoo)
+	stop := t.start("", StepStop, odooSubject)
+	stopErr := ignoreNotFound(containers.StopContainer(ctx, je.odoo.ID, odooStopGrace))
+	stop.finish(ctx, stopErr)
+
+	var jobErr error
+	reported := false
+	if stopErr == nil {
+		run := t.start("", StepJob, subject)
+		var out jobOutput
+		if out, jobErr = runJob(ctx, containers, job, run); jobErr == nil {
+			result.Ran = true
+			reported, jobErr = report(out)
+		}
+		run.finish(ctx, jobErr)
+	}
+
+	// Odoo starts again whatever happened, on a context the interruption
+	// does not end (ADR 0013 §3 step 5, §8).
+	interrupted := ctx.Err() != nil
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
+	defer cancel()
+	// A helper that reported caught its own failure and Odoo reset the
+	// states; one that died, was stopped, or could not be followed may
+	// have left them transient, and the start would resume its work
+	// (A1.1).
+	if stopErr == nil && !reported {
+		result.Ran, result.ReadBack = true, true
+		if _, err := je.b.runSQL(rctx, je.pg, db, resetModuleStatesScript, nil); err != nil {
+			result.Problems = append(result.Problems, "resetting transient module states: "+err.Error())
+		}
+	}
+	start := t.start("", StepStart, odooSubject)
+	readyErr := startContainer(rctx, containers, je.odoo.ID, desired.Odoo.Spec.Ports)
+	if readyErr == nil {
+		wait := t.start(start.id(), StepWait, odooSubject)
+		readyErr = waitReady(rctx, containers, &desired.Odoo, wait)
+		wait.finish(rctx, readyErr)
+	}
+	start.finish(rctx, readyErr)
+	if info, err := containers.InspectContainer(rctx, je.odoo.ID); err == nil {
+		result.URL = odooURL(info)
+	}
+	switch {
+	case interrupted:
+		if readyErr != nil {
+			result.Problems = append(result.Problems, readyErr.Error())
+		}
+		result.Err = ctx.Err()
+	case readyErr != nil:
+		result.Err = readyErr
+	case stopErr != nil:
+		result.Err = stopErr
+	default:
+		result.Err = jobErr
+	}
+	return result
 }
