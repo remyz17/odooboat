@@ -205,7 +205,7 @@ func TestJob(t *testing.T) {
 	odooHash := d.Odoo.Hash
 	const op = "6f1c2d3e-4444-4444-8444-444444444444"
 	request := []byte(`{"protocol":1}`)
-	job, err := d.Job(op, request)
+	job, err := d.Job("module", op, request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,12 +219,12 @@ func TestJob(t *testing.T) {
 	if len(job.Spec.Ports) != 0 {
 		t.Errorf("ports = %v", job.Spec.Ports)
 	}
-	if !reflect.DeepEqual(job.Spec.Cmd, JobCmd()) {
+	if !reflect.DeepEqual(job.Spec.Cmd, JobCmd("module")) {
 		t.Errorf("cmd = %v", job.Spec.Cmd)
 	}
 	wantCmd := []string{"python", "-I", HelperPath, "module", "--config", "/opt/odooboat/run/odoo.conf", "--request", "/opt/odooboat/run/request.json"}
-	if !reflect.DeepEqual(JobCmd(), wantCmd) {
-		t.Errorf("JobCmd = %v", JobCmd())
+	if !reflect.DeepEqual(JobCmd("module"), wantCmd) {
+		t.Errorf("JobCmd = %v", JobCmd("module"))
 	}
 	claim := runtime.DecodeOwnership(runtime.ResourceContainer, job.Spec.Labels)
 	if claim.State != runtime.ClaimValid || claim.Ownership.Role != runtime.RoleJob || claim.Ownership.OperationID != op ||
@@ -238,9 +238,17 @@ func TestJob(t *testing.T) {
 		!reflect.DeepEqual(job.Files[1], File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request}) {
 		t.Errorf("files = %+v", job.Files)
 	}
-	other, err := d.Job(op, []byte(`{"protocol":2}`))
+	other, err := d.Job("module", op, []byte(`{"protocol":2}`))
 	if err != nil || other.Hash == job.Hash {
 		t.Errorf("hash does not follow the request: %v", err)
+	}
+	test, err := d.Job("test", op, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCmd[3] = "test"
+	if !reflect.DeepEqual(test.Spec.Cmd, wantCmd) {
+		t.Errorf("test cmd = %v", test.Spec.Cmd)
 	}
 	if d.Odoo.Hash != odooHash || len(d.Odoo.Files) != 1 {
 		t.Errorf("Job changed the odoo container")
