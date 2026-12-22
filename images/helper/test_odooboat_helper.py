@@ -649,5 +649,440 @@ class RunModuleRegistryFails(unittest.TestCase):
         self.assertEqual([(m["name"], m["outcome"]) for m in report["modules"]], [("my_mod", "failed")])
 
 
+class TestFilter(unittest.TestCase):
+    def test_filter(self):
+        self.assertEqual(helper.test_filter(["a", "b"], ""), "/a,/b")
+        self.assertEqual(helper.test_filter(["a"], "/a:T.m"), "/a:T.m")
+
+
+class TestArguments(unittest.TestCase):
+    def test_modes(self):
+        request = {"database": "db", "modules": ["a", "b"], "mode": "install", "tags": ""}
+        self.assertEqual(helper.test_arguments("/c", request),
+                         ["-c", "/c", "-d", "db", "-i", "a,b", "--test-tags", "/a,/b", "--stop-after-init", "--workers", "0"])
+        request.update(mode="update", tags="-slow")
+        self.assertEqual(helper.test_arguments("/c", request)[4:8], ["-u", "a,b", "--test-tags", "-slow"])
+
+
+class TestName(unittest.TestCase):
+    def test_table(self):
+        method = "odoo.addons.sale.tests.test_x.TestX.test_a"
+        for test_id, want in [
+            (method, ("sale", "TestX.test_a")),
+            (method + " (i=1)", ("sale", "TestX.test_a (i=1)")),
+            (method + " (name='a.b')", ("sale", "TestX.test_a (name='a.b')")),
+            ("setUpClass (odoo.addons.sale.tests.test_x.TestX)", ("sale", "TestX.setUpClass")),
+            ("odoo.upgrade.sale.tests.test_x.TestX.test_a", ("", "odoo.upgrade.sale.tests.test_x.TestX.test_a")),
+        ]:
+            self.assertEqual(helper.test_name(test_id), want, test_id)
+
+
+class Shorten(unittest.TestCase):
+    def test_shorten(self):
+        self.assertEqual(helper.shorten("abcd", 4, "head"), "abcd")
+        self.assertEqual(helper.shorten("abcdef", 4, "head"), "abcd[… 2 characters cut]")
+        self.assertEqual(helper.shorten("abcdef", 4, "tail"), "[… 2 characters cut]cdef")
+
+
+class IsTestSummary(unittest.TestCase):
+    def test_table(self):
+        for logger, message, want in [
+            ("odoo.tests.result", "1 failed, 0 error(s) of 3 tests when loading database 'x'", True),
+            ("odoo.modules.loading", "Module sale: 4 failures, 4 errors of 10 tests", True),
+            ("odoo.modules.loading", "At least one test failed when loading the modules.", True),
+            ("odoo.modules.loading", "invalid module names, ignored: x", False),
+            ("odoo.addons.sale.tests.test_x", "an ERROR logged by a test", False),
+        ]:
+            self.assertEqual(helper.is_test_summary(logger, message), want, message)
+
+
+def method_id(name, module="sale", cls="TestX"):
+    return "odoo.addons.%s.tests.test_x.%s.%s" % (module, cls, name)
+
+
+def record_failure(recorder, test_id, method, kind="failure", message="AssertionError: x", tb="tb"):
+    recorder.failed(test_id, method, kind, "tests/test_x.py", 3, message, tb)
+
+
+def run_test(recorder, name, module="sale", outcome="passed"):
+    test_id = method_id(name, module)
+    recorder.start(test_id)
+    if outcome == "passed":
+        recorder.passed(test_id)
+    elif outcome == "skipped":
+        recorder.skipped(test_id, "no browser")
+    else:
+        record_failure(recorder, test_id, test_id, outcome)
+    recorder.stop(test_id)
+
+
+class RecorderTest(unittest.TestCase):
+    def test_subtests_are_one_failed_method(self):
+        r = helper.TestRecorder()
+        t = method_id("test_sub")
+        r.start(t)
+        record_failure(r, t + " (i=1)", t)
+        record_failure(r, t + " (i=3)", t)
+        r.stop(t)
+        c = r.counts()
+        self.assertEqual((len(r.failures), c["run"], c["failed"], c["errors"], c["passed"]), (2, 1, 1, 0, 0))
+
+    def test_an_error_beats_a_failure(self):
+        r = helper.TestRecorder()
+        t = method_id("test_a")
+        r.start(t)
+        record_failure(r, t, t, "failure")
+        record_failure(r, t, t, "error")
+        r.stop(t)
+        self.assertEqual((r.counts()["errors"], r.counts()["failed"]), (1, 0))
+
+    def test_a_retry_counts_once(self):
+        r = helper.TestRecorder()
+        t = method_id("test_a")
+        r.start(t)
+        r.stop(t)
+        run_test(r, "test_a")
+        self.assertEqual((r.counts()["run"], r.counts()["passed"]), (1, 1))
+
+    def test_class_level_events(self):
+        r = helper.TestRecorder()
+        record_failure(r, "setUpClass (odoo.addons.sale.tests.test_x.TestX)", None, "error")
+        r.skipped("setUpClass (odoo.addons.sale.tests.test_x.TestY)", "not here")
+        c = r.counts("sale")
+        self.assertEqual((c["run"], c["errors"], c["skipped"]), (0, 1, 1))
+        self.assertEqual(r.failures[0]["test"], "TestX.setUpClass")
+
+    def test_limit_keeps_the_counts(self):
+        r = helper.TestRecorder(limit=2)
+        for name in ("test_a", "test_b", "test_c"):
+            run_test(r, name, outcome="failure")
+        self.assertEqual((len(r.failures), r.failures_truncated, r.counts()["failed"]), (2, 1, 3))
+
+    def test_huge_failure_is_cut(self):
+        r = helper.TestRecorder()
+        t = method_id("test_a")
+        r.start(t)
+        record_failure(r, t, t, message="m" * 5000000, tb="t" * 5000000)
+        f = r.failures[0]
+        self.assertEqual(f["message"], "m" * 2000 + "[… 4998000 characters cut]")
+        self.assertTrue(f["traceback"].endswith("t" * 16000) and len(f["traceback"]) < 16100)
+
+    def test_phase(self):
+        r = helper.TestRecorder()
+        r.phase = "post_install"
+        run_test(r, "test_a", outcome="failure")
+        self.assertEqual(r.failures[0]["phase"], "post_install")
+
+
+class BuildTestReport(unittest.TestCase):
+    def report(self, recorder, requested, states, error=None):
+        return helper.build_test_report(recorder, requested, states, error, helper.MessageCollector())
+
+    def test_modules_order_and_counts(self):
+        r = helper.TestRecorder()
+        for module in ("web", "sale", "crm", "base"):
+            run_test(r, "test_a", module)
+        states = {m: ("installed", "1.0") for m in ("web", "sale", "crm", "base", "mail")}
+        report = self.report(r, ["sale", "mail"], states)
+        self.assertEqual([(m["name"], m["requested"], m["run"]) for m in report["modules"]],
+                         [("sale", True, 1), ("mail", True, 0), ("base", False, 1), ("crm", False, 1), ("web", False, 1)])
+        self.assertEqual((report["modules"][0]["state"], report["modules"][0]["version"]), ("installed", "1.0"))
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["totals"]["passed"], 4)
+
+    def test_not_installed(self):
+        for states in ({}, {"x": ("uninstalled", "")}):
+            report = self.report(helper.TestRecorder(), ["x"], states)
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["problems"], ["module x is not installed after the run"])
+
+    def test_skips_are_grouped(self):
+        r = helper.TestRecorder()
+        for name, reason in (("test_a", "z"), ("test_b", "a"), ("test_c", "z")):
+            r.start(method_id(name))
+            r.skipped(method_id(name), reason)
+        report = self.report(r, [], {})
+        self.assertEqual(report["skips"], [{"reason": "z", "count": 2, "tests": ["TestX.test_a", "TestX.test_c"]},
+                                           {"reason": "a", "count": 1, "tests": ["TestX.test_b"]}])
+
+    def test_error_wins_over_installed(self):
+        error = {"type": "ImportError", "message": "x", "traceback": "tb"}
+        report = self.report(helper.TestRecorder(), ["x"], {"x": ("installed", "1.0")}, error)
+        self.assertFalse(report["ok"])
+        self.assertEqual((report["error"], report["problems"]), (error, []))
+
+    def test_error_hides_the_not_installed_problem(self):
+        error = {"type": "ParseError", "message": "x", "traceback": "tb"}
+        self.assertEqual(self.report(helper.TestRecorder(), ["x"], {"x": ("uninstalled", "")}, error)["problems"], [])
+
+    def test_failure(self):
+        r = helper.TestRecorder()
+        run_test(r, "test_a", outcome="failure")
+        self.assertFalse(self.report(r, ["sale"], {"sale": ("installed", "1.0")})["ok"])
+
+
+class FakeCase:
+    """What the wrappers read of an Odoo test case."""
+
+    def __init__(self, test_id, test_case=None):
+        self._id, self.test_case = test_id, test_case
+
+    def id(self):
+        return self._id
+
+
+def fake_result_class(log=None):
+    class OdooTestResult:
+        _soft_fail = False
+
+        def __init__(self):
+            self.calls = []
+
+        def startTest(self, test):
+            self.calls.append("start")
+
+        def stopTest(self, test):
+            self.calls.append("stop")
+
+        def addSuccess(self, test):
+            self.calls.append("success")
+
+        def addSkip(self, test, reason):
+            self.calls.append("skip")
+
+        def addError(self, test, err):
+            self.calls.append("error")
+            self.logError("ERROR", test, err)
+
+        def addFailure(self, test, err):
+            self.calls.append("failure")
+            self.logError("FAIL", test, err)
+
+        def logError(self, flavour, test, err):
+            self.calls.append("log")
+            if log:
+                log()
+
+        def getErrorCallerInfo(self, err, test):
+            return self.info
+
+        def _exc_info_to_string(self, err, test):
+            return "trimmed traceback"
+
+        info = None
+
+    return OdooTestResult
+
+
+def raised(function):
+    try:
+        function()
+    except Exception:
+        return sys.exc_info()
+    raise AssertionError("nothing raised")
+
+
+class ObserveTests(unittest.TestCase):
+    def observe(self, log=None):
+        recorder = helper.TestRecorder()
+        cls = fake_result_class(log)
+        loader = types.SimpleNamespace(make_suite=lambda names, position="at_install": (names, position))
+        helper.observe_tests(recorder, cls, loader)
+        return recorder, cls(), loader
+
+    def test_outcomes_and_originals(self):
+        recorder, result, _ = self.observe()
+        a, b = FakeCase(method_id("test_a")), FakeCase(method_id("test_b"))
+        result.startTest(a)
+        result.addSuccess(a)
+        result.stopTest(a)
+        result.startTest(b)
+        result.addSkip(b, "why")
+        result.stopTest(b)
+        self.assertEqual(result.calls, ["start", "success", "stop", "start", "skip", "stop"])
+        c = recorder.counts("sale")
+        self.assertEqual((c["run"], c["passed"], c["skipped"]), (2, 1, 1))
+
+    def test_failure_of_a_subtest(self):
+        recorder, result, _ = self.observe()
+        case = FakeCase(method_id("test_a"))
+        with tempfile.TemporaryDirectory() as d:
+            module = types.ModuleType("odoo.addons.sale")
+            module.__path__ = [d]
+            result.info = (os.path.join(d, "tests", "test_x.py"), 57, "test_a", None)
+            with mock.patch.dict(sys.modules, {"odoo.addons.sale": module}):
+                result.startTest(case)
+                result.addFailure(FakeCase(case.id() + " (i=1)", case), raised(lambda: self.assertEqual(1, 2)))
+        f = recorder.failures[0]
+        self.assertEqual((f["test"], f["module"], f["kind"], f["file"], f["line"], f["message"], f["traceback"]),
+                         ("TestX.test_a (i=1)", "sale", "failure", "tests/test_x.py", 57, "AssertionError: 1 != 2", "trimmed traceback"))
+        self.assertEqual((recorder.counts()["run"], recorder.counts()["failed"]), (1, 1))
+
+    def test_class_level_location(self):
+        recorder, result, _ = self.observe()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "tests", "test_x.py")
+            write(path, "def setup(call):\n    call()\n")
+            scope = {}
+            exec(compile("def setup(call):\n    call()\n", path, "exec"), scope)
+            module = types.ModuleType("odoo.addons.sale")
+            module.__path__ = [d]
+
+            def outside():
+                raise RuntimeError("setup boom")
+
+            with mock.patch.dict(sys.modules, {"odoo.addons.sale": module}):
+                result.addError(FakeCase("setUpClass (odoo.addons.sale.tests.test_x.TestX)"), raised(lambda: scope["setup"](outside)))
+        f = recorder.failures[0]
+        self.assertEqual((f["test"], f["kind"], f["file"], f["line"]), ("TestX.setUpClass", "error", "tests/test_x.py", 2))
+        self.assertEqual((recorder.counts()["run"], recorder.counts()["errors"]), (0, 1))
+
+    def test_soft_failure_is_ignored(self):
+        recorder, result, _ = self.observe()
+        case = FakeCase(method_id("test_a"))
+        result.startTest(case)
+        result._soft_fail = True
+        result.addFailure(case, raised(lambda: self.assertEqual(1, 2)))
+        self.assertEqual((recorder.failures, result.calls), ([], ["start", "failure", "log"]))
+
+    def test_phase_follows_make_suite(self):
+        recorder, _, loader = self.observe()
+        self.assertEqual(loader.make_suite(["sale"]), (["sale"], "at_install"))
+        self.assertEqual(recorder.phase, "at_install")
+        self.assertEqual(loader.make_suite(["sale"], "post_install"), (["sale"], "post_install"))
+        self.assertEqual(recorder.phase, "post_install")
+
+
+class TestLogHandlers(unittest.TestCase):
+    """What the capture of a test run keeps of Odoo's log."""
+
+    def setUp(self):
+        import logging
+        self.logger = logging.getLogger("odoo.addons.sale.tests.test_x")
+        self.server = logging.getLogger("odoo.service.server")
+        self.root = logging.getLogger()
+        before = list(self.root.handlers)
+        self.addCleanup(lambda: setattr(self.root, "handlers", before))
+        self.root.handlers = []
+        self.collector, self.recorder = helper.MessageCollector(), helper.TestRecorder()
+        self.handler = helper.TestCaptureHandler(self.collector, self.recorder)
+        self.root.addHandler(self.handler)
+
+    def test_a_reported_failure_is_not_a_message(self):
+        import threading
+
+        def log():
+            self.logger.error("FAIL: TestX.test_a")
+            other = threading.Thread(target=lambda: self.logger.error("from a request"))
+            other.start()
+            other.join()
+
+        cls = fake_result_class(log)
+        helper.observe_tests(self.recorder, cls, types.SimpleNamespace(make_suite=lambda *a: None))
+        case = FakeCase(method_id("test_a"))
+        cls().addFailure(case, raised(lambda: self.assertEqual(1, 2)))
+        self.logger.error("logged by a test")
+        self.assertEqual([m["message"] for m in self.collector.messages()], ["from a request", "logged by a test"])
+
+    def test_the_initialization_error_is_kept_apart(self):
+        try:
+            raise ValueError("bad data")
+        except ValueError:
+            self.server.critical("Failed to initialize database `%s`.", "db", exc_info=True)
+        self.assertEqual(self.collector.messages(), [])
+        error = self.handler.error
+        self.assertEqual((error["type"], error["message"]), ("ValueError", "bad data"))
+        self.assertIn("test_the_initialization_error", error["traceback"])
+
+
+class MissingHooks(unittest.TestCase):
+    def test_missing(self):
+        cls = fake_result_class()
+        loader = types.SimpleNamespace(make_suite=lambda: None)
+        server = types.SimpleNamespace(start=lambda: None)
+        self.assertEqual(helper.missing_hooks(cls, loader, server), [])
+        del cls.addSkip
+        self.assertEqual(helper.missing_hooks(cls, types.SimpleNamespace(), server),
+                         ["OdooTestResult.addSkip", "loader.make_suite"])
+
+
+TEST_MAIN = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import odooboat_helper as helper
+def fake(config_path, request):
+    print("noise")
+    raise SystemExit(3)
+helper.run_tests = fake
+sys.exit(helper.main(["test", "--config", "/c", "--request", sys.argv[2]]))
+"""
+
+
+class TestMain(unittest.TestCase):
+    def test_exit_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            req = os.path.join(d, "request.json")
+            write(req, json.dumps({"protocol": 1, "database": "demo", "modules": ["a"], "mode": "install", "tags": ""}))
+            p = subprocess.run([sys.executable, "-I", "-c", TEST_MAIN, os.path.dirname(os.path.abspath(helper.__file__)), req],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(len(p.stdout.splitlines()), 1, p.stdout)
+        report = json.loads(p.stdout)
+        self.assertEqual((report["ok"], report["error"]["type"], report["totals"]["run"], report["modules"], report["skips"]),
+                         (False, "SystemExit", 0, [], []))
+        self.assertIn("noise", p.stderr)
+
+
+class RunTests(unittest.TestCase):
+    """run_tests against a fake Odoo whose server plays a scenario."""
+
+    def run_tests(self, start, states, result_class=None):
+        config = {"dbfilter": "^x$"}
+        parsed = []
+        fake_config = mock.MagicMock()
+        fake_config.parse_config.side_effect = parsed.append
+        fake_config.__setitem__.side_effect = config.__setitem__
+        result_class = result_class or fake_result_class()
+        odoo = types.SimpleNamespace(
+            sql_db=types.SimpleNamespace(db_connect=mock.MagicMock(), close_all=lambda: None),
+            tools=types.SimpleNamespace(config=fake_config))
+        loader = types.SimpleNamespace(make_suite=lambda *a: None)
+        server = types.SimpleNamespace(start=lambda preload, stop: start(result_class, preload, stop))
+        import logging
+        before = list(logging.getLogger().handlers)
+        self.addCleanup(lambda: setattr(logging.getLogger(), "handlers", before))
+        with mock.patch.object(helper, "_import_odoo", return_value=odoo), \
+                mock.patch.object(helper, "_import_odoo_tests", return_value=(result_class, loader, server)), \
+                mock.patch.object(helper, "_module_states", return_value=states):
+            report = helper.run_tests("/c", {"database": "db", "modules": ["sale"], "mode": "install", "tags": ""})
+        return report, config, parsed
+
+    def test_green(self):
+        def start(cls, preload, stop):
+            self.assertEqual((preload, stop), (["db"], True))
+            result, case = cls(), FakeCase(method_id("test_a"))
+            result.startTest(case)
+            result.addSuccess(case)
+            result.stopTest(case)
+            return 0
+        report, config, parsed = self.run_tests(start, {"sale": ("installed", "1.0")})
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(config["dbfilter"], "")
+        self.assertEqual(parsed[0][:6], ["-c", "/c", "-d", "db", "-i", "sale"])
+
+    def test_initialization_failure_without_a_record(self):
+        report, _, _ = self.run_tests(lambda *a: -1, {"sale": ("installed", "1.0")})
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"]["message"], "Odoo could not initialize the database")
+
+    def test_missing_hook_runs_nothing(self):
+        cls = fake_result_class()
+        del cls.addSkip
+        report, _, _ = self.run_tests(lambda *a: self.fail("started"), {"sale": ("installed", "1.0")}, cls)
+        self.assertEqual(report["problems"],
+                         ["this Odoo has no OdooTestResult.addSkip, which odooboat needs to observe tests"])
+        self.assertFalse(report["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

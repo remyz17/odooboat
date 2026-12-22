@@ -26,6 +26,13 @@ installs, updates or uninstalls modules through ir.module.module in this
 process, and prints one JSON result with Odoo's warnings as data on the
 original stdout; anything else written to stdout goes to stderr. It exits 1
 when the action was refused or raised (ADR 0013 §5, A1).
+
+    python -I odooboat_helper.py test --config CONF --request request.json
+
+installs or updates modules with their tests enabled, through Odoo's own
+server, and prints one JSON result: counts, failures with their location,
+and skips. It exits 1 unless every module loaded and no test failed (ADR
+0014 §4, A1).
 """
 
 import argparse
@@ -37,6 +44,8 @@ import re
 import signal
 import subprocess
 import sys
+import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -351,14 +360,18 @@ def param_setter(model):
     return getattr(model, "set_str", None) or model.set_param
 
 
-def _load_odoo(config_path):
+def _import_odoo():
     sys.path.insert(0, COMMUNITY)
     import odoo
     import odoo.api
     import odoo.modules.registry
     import odoo.sql_db
     import odoo.tools
+    return odoo
 
+
+def _load_odoo(config_path):
+    odoo = _import_odoo()
     odoo.tools.config.parse_config(["-c", config_path])
     odoo.tools.config["list_db"] = True
     return odoo
@@ -620,9 +633,15 @@ def run_module(config_path, request):
             "error": error, "problems": problems}
 
 
-def module_main(config_path, request_path):
-    """Runs run_module with fd 1 pointed at fd 2, so that a print from Odoo
-    or module code cannot corrupt the result written on the saved stdout."""
+def _error(exc):
+    return {"type": type(exc).__name__, "message": str(exc),
+            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip("\n")}
+
+
+def _report_main(run, config_path, request_path, empty):
+    """Writes what run(config_path, request) reports, with fd 1 pointed at
+    fd 2, so that a print from Odoo or module code cannot corrupt the result
+    written on the saved stdout. empty is the report run did not make."""
     out = os.fdopen(os.dup(1), "w")
     sys.stdout.flush()
     os.dup2(2, 1)
@@ -630,16 +649,309 @@ def module_main(config_path, request_path):
     try:
         with open(request_path, encoding="utf-8") as handle:
             request = json.load(handle)
-        report = run_module(config_path, request)
-    except Exception as exc:  # every failure is reported, never raised
-        report = {"protocol": PROTOCOL, "ok": False, "modules": [], "messages": [], "messages_truncated": 0,
-                  "error": {"type": type(exc).__name__, "message": str(exc),
-                            "traceback": traceback.format_exc().rstrip("\n")},
-                  "problems": []}
+        report = run(config_path, request)
+    except (Exception, SystemExit) as exc:  # every failure is reported, never raised
+        report = dict(empty, ok=False, error=_error(exc))
     json.dump(report, out, sort_keys=True)
     out.write("\n")
     out.flush()
     return 0 if report["ok"] else 1
+
+
+def module_main(config_path, request_path):
+    return _report_main(run_module, config_path, request_path,
+                        {"protocol": PROTOCOL, "modules": [], "messages": [], "messages_truncated": 0, "problems": []})
+
+
+# What a failure keeps of its message and traceback: one test comparing two
+# large documents must not cost the whole result (ADR 0014 A2).
+FAILURE_LIMIT = 200
+FAILURE_MESSAGE_LIMIT = 2000
+FAILURE_TRACEBACK_LIMIT = 16000
+
+# The kinds of failure and the count each one adds to.
+FAILURE_COUNTS = {"failure": "failed", "error": "errors"}
+
+RESULT_HOOKS = ("startTest", "stopTest", "addSuccess", "addSkip", "addError", "addFailure", "logError",
+                "getErrorCallerInfo", "_exc_info_to_string")
+
+MODULE_TEST_SUMMARY = re.compile(r"^Module \S+: \d+ failures, \d+ errors of \d+ tests$")
+
+
+def test_filter(modules, tags):
+    """The --test-tags of a run: the tests of the requested modules, unless
+    the caller chose."""
+    return tags or ",".join("/" + name for name in modules)
+
+
+def test_arguments(config_path, request):
+    """The command line odoo-bin would get. Tests need the threaded server."""
+    return ["-c", config_path, "-d", request["database"],
+            "-u" if request["mode"] == "update" else "-i", ",".join(request["modules"]),
+            "--test-tags", test_filter(request["modules"], request["tags"]),
+            "--stop-after-init", "--workers", "0"]
+
+
+def test_name(test_id):
+    """(module, name) of a unittest id: Class.method, with the parameters of
+    a subtest, or Class.setUpClass for a class-level event. An id outside
+    odoo.addons is its own name."""
+    path, _, params = test_id.partition(" ")
+    hook = ""
+    if params.startswith("(odoo.addons."):
+        path, hook, params = params.strip("()"), path, ""
+    parts = path.split(".")
+    if parts[:2] != ["odoo", "addons"] or len(parts) < 5:
+        return "", test_id
+    name = "%s.%s" % (parts[-1], hook) if hook else ".".join(parts[-2:])
+    return parts[2], name + (" " + params if params else "")
+
+
+def shorten(text, limit, keep):
+    """text cut to limit characters, keeping its head or its tail."""
+    if len(text) <= limit:
+        return text
+    mark = "[… %d characters cut]" % (len(text) - limit)
+    return text[:limit] + mark if keep == "head" else mark + text[-limit:]
+
+
+def is_test_summary(logger, message):
+    """Whether a record only repeats the outcome of tests (ADR 0014 A1.5)."""
+    if logger == "odoo.tests.result":
+        return True
+    return logger == "odoo.modules.loading" and bool(
+        MODULE_TEST_SUMMARY.match(message) or message.startswith("At least one test failed"))
+
+
+class TestRecorder:
+    """The outcomes of a run, counted per test method: Odoo's own totals
+    count each subtest and each retry (ADR 0014 A1.3)."""
+
+    def __init__(self, limit=FAILURE_LIMIT):
+        self.limit = limit
+        self.phase = ""
+        self.failures = []
+        self.failures_truncated = 0
+        self.skips = {}  # reason -> names
+        self.reporting = threading.local()  # .active while Odoo logs a failure
+        self._methods = {}
+        self._class_events = []  # (module, count key)
+
+    def start(self, test_id):
+        previous = self._methods.get(test_id)
+        self._methods[test_id] = {"outcomes": set(), "started": time.monotonic(),
+                                  "duration": previous["duration"] if previous else 0.0}
+
+    def stop(self, test_id):
+        method = self._methods[test_id]
+        method["duration"] += time.monotonic() - method["started"]
+
+    def passed(self, test_id):
+        self._methods[test_id]["outcomes"].add("passed")
+
+    def skipped(self, test_id, reason):
+        module, name = test_name(test_id)
+        self.skips.setdefault(str(reason), []).append(name)
+        self._add(test_id, module, "skipped")
+
+    def failed(self, test_id, method_id, kind, file, line, message, traceback_text):
+        module, name = test_name(test_id)
+        self._add(method_id, module, FAILURE_COUNTS[kind])
+        if len(self.failures) >= self.limit:
+            self.failures_truncated += 1
+            return
+        self.failures.append({"test": name, "module": module, "phase": self.phase, "kind": kind, "file": file, "line": line,
+                              "message": shorten(message, FAILURE_MESSAGE_LIMIT, "head"),
+                              "traceback": shorten(traceback_text, FAILURE_TRACEBACK_LIMIT, "tail")})
+
+    def _add(self, method_id, module, outcome):
+        if method_id in self._methods:
+            self._methods[method_id]["outcomes"].add(outcome)
+        else:
+            self._class_events.append((module, outcome))
+
+    def modules(self):
+        """The modules something was recorded for."""
+        names = {test_name(test_id)[0] for test_id in self._methods}
+        return (names | {module for module, _ in self._class_events}) - {""}
+
+    def counts(self, module=None):
+        """The counts of module, or of the whole run."""
+        counts = {"run": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "duration": 0.0}
+        for test_id, method in self._methods.items():
+            if module is not None and test_name(test_id)[0] != module:
+                continue
+            counts["run"] += 1
+            counts["duration"] += method["duration"]
+            for outcome in ("errors", "failed", "skipped", "passed"):  # the worst one counts
+                if outcome in method["outcomes"]:
+                    counts[outcome] += 1
+                    break
+        for owner, outcome in self._class_events:
+            if module is None or owner == module:
+                counts[outcome] += 1
+        counts["duration"] = round(counts["duration"], 2)
+        return counts
+
+
+class TestCaptureHandler(CaptureHandler):
+    """Leaves out what the recorder already has, and keeps apart the
+    exception Odoo logs, and never raises, when a database does not load."""
+
+    def __init__(self, collector, recorder):
+        CaptureHandler.__init__(self, collector)
+        self.recorder = recorder
+        self.error = None
+
+    def emit(self, record):
+        if getattr(self.recorder.reporting, "active", False):
+            return
+        if (record.name == "odoo.service.server" and record.levelno == logging.CRITICAL
+                and record.exc_info and record.exc_info[1] is not None):
+            self.error = _error(record.exc_info[1])
+            return
+        if not is_test_summary(record.name, record.getMessage()):
+            CaptureHandler.emit(self, record)
+
+
+def missing_hooks(result_class, loader, server):
+    """The names observe_tests and run_tests rely on that this Odoo lacks."""
+    missing = ["OdooTestResult." + name for name in RESULT_HOOKS if not hasattr(result_class, name)]
+    if not hasattr(loader, "make_suite"):
+        missing.append("loader.make_suite")
+    if not hasattr(server, "start"):
+        missing.append("server.start")
+    return missing
+
+
+def _failure_location(result, test, err):
+    """(file, line) of a failure, relative to its module: the line in the
+    test method, as Odoo finds it, else the last one in the module."""
+    module, _ = test_name(test.id())
+    package = sys.modules.get("odoo.addons." + module)
+    root = os.path.join(list(package.__path__)[0], "") if package else None
+    info = result.getErrorCallerInfo(err, test)
+    if info:
+        path, line = info[0], info[1]
+    else:
+        frames = traceback.extract_tb(err[2])
+        own = [frame for frame in frames if root and frame.filename.startswith(root)] or frames
+        if not own:
+            return "", 0
+        path, line = own[-1].filename, own[-1].lineno
+    if root and path.startswith(root):
+        path = path[len(root):]
+    return path, line
+
+
+def observe_tests(recorder, result_class, loader):
+    """Tells recorder what Odoo's test result sees, without changing it."""
+    def before(name, note):
+        original = getattr(result_class, name)
+
+        def method(self, *args):
+            note(self, *args)
+            return original(self, *args)
+        setattr(result_class, name, method)
+
+    def failed(kind):
+        def note(result, test, err):
+            if result._soft_fail:  # Odoo runs the test again
+                return
+            case = test
+            while getattr(case, "test_case", None):
+                case = case.test_case
+            path, line = _failure_location(result, test, err)
+            message = "".join(traceback.format_exception_only(err[0], err[1])).strip()
+            recorder.failed(test.id(), case.id(), kind, path, line, message, result._exc_info_to_string(err, test))
+        return note
+
+    before("startTest", lambda result, test: recorder.start(test.id()))
+    before("stopTest", lambda result, test: recorder.stop(test.id()))
+    before("addSuccess", lambda result, test: recorder.passed(test.id()))
+    before("addSkip", lambda result, test, reason: recorder.skipped(test.id(), reason))
+    before("addFailure", failed("failure"))
+    before("addError", failed("error"))
+
+    log_error = result_class.logError
+
+    def quiet_log_error(self, *args):
+        recorder.reporting.active = True
+        try:
+            return log_error(self, *args)
+        finally:
+            recorder.reporting.active = False
+    result_class.logError = quiet_log_error
+
+    make_suite = loader.make_suite
+
+    def observed_make_suite(module_names, position="at_install"):
+        recorder.phase = position
+        return make_suite(module_names, position)
+    loader.make_suite = observed_make_suite
+
+
+def build_test_report(recorder, requested, states, error, collector, problems=()):
+    """The result of a run. An installed module proves nothing: 19.0 and
+    20.0 commit that state before the tests run (ADR 0014 A1.2)."""
+    problems = list(problems)
+    if error is None and not problems:
+        problems = ["module %s is not installed after the run" % name
+                    for name in requested if states.get(name, ("",))[0] != "installed"]
+    modules = []
+    for name in list(requested) + sorted(recorder.modules() - set(requested)):
+        state, version = states.get(name, ("", ""))
+        modules.append(dict(recorder.counts(name), name=name, requested=name in requested, state=state, version=version))
+    skips = [{"reason": reason, "count": len(names), "tests": names} for reason, names in recorder.skips.items()]
+    return {"protocol": PROTOCOL, "ok": error is None and not problems and not recorder.failures,
+            "totals": recorder.counts(), "modules": modules,
+            "failures": recorder.failures, "failures_truncated": recorder.failures_truncated,
+            "skips": sorted(skips, key=lambda s: (-s["count"], s["reason"])),
+            "messages": collector.messages(), "messages_truncated": collector.truncated,
+            "error": error, "problems": problems}
+
+
+def _import_odoo_tests():
+    """Only once the configuration is parsed: odoo.tests reads it."""
+    import odoo.service.server
+    from odoo.tests import loader
+    from odoo.tests.result import OdooTestResult
+    return OdooTestResult, loader, odoo.service.server
+
+
+def run_tests(config_path, request):
+    """Installs or updates request["modules"] with their tests enabled, as
+    odoo-bin does, and reports what the tests gave (ADR 0014 §4)."""
+    odoo = _import_odoo()
+    odoo.tools.config.parse_config(test_arguments(config_path, request))
+    # A user's filter would hide the dataset from HTTP tests.
+    odoo.tools.config["dbfilter"] = ""
+    recorder, collector = TestRecorder(), MessageCollector()
+    result_class, loader, server = _import_odoo_tests()
+    modules, database = list(request["modules"]), request["database"]
+    problems = ["this Odoo has no %s, which odooboat needs to observe tests" % name
+                for name in missing_hooks(result_class, loader, server)]
+    if problems:
+        return build_test_report(recorder, modules, {}, None, collector, problems)
+    handler = TestCaptureHandler(collector, recorder)
+    logging.getLogger().addHandler(handler)
+    observe_tests(recorder, result_class, loader)
+
+    code = server.start(preload=[database], stop=True)
+    error = handler.error
+    if error is None and code not in (0, None) and code < 0:
+        error = {"type": "RuntimeError", "message": "Odoo could not initialize the database", "traceback": ""}
+    try:
+        with odoo.sql_db.db_connect(database).cursor() as cr:
+            states = _module_states(cr)
+    finally:
+        odoo.sql_db.close_all()
+    return build_test_report(recorder, modules, states, error, collector)
+
+
+def test_main(config_path, request_path):
+    empty = build_test_report(TestRecorder(), [], {}, None, MessageCollector())
+    return _report_main(run_tests, config_path, request_path, empty)
 
 
 def main(argv=None):
@@ -667,8 +979,13 @@ def main(argv=None):
     module_parser = commands.add_parser("module", help="install, update or uninstall modules; the request is a JSON file")
     module_parser.add_argument("--config", required=True)
     module_parser.add_argument("--request", required=True)
+    test_parser = commands.add_parser("test", help="run the tests of modules; the request is a JSON file")
+    test_parser.add_argument("--config", required=True)
+    test_parser.add_argument("--request", required=True)
     args = parser.parse_args(argv)
 
+    if args.command == "test":
+        return test_main(args.config, args.request)
     if args.command == "module":
         return module_main(args.config, args.request)
     if args.command == "manifest":
