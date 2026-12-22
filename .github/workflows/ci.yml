@@ -1,7 +1,10 @@
 name: CI
 
+# A branch is tested through its pull request: running on its pushes too would
+# take a second macOS runner for the same commit.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
