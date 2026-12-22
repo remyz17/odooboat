@@ -178,6 +178,31 @@ func moduleNames(action ModuleAction, names []string) ([]string, error) {
 	return out, nil
 }
 
+// requireStarted refuses an environment that was never started:
+// withEnvironment would bind it, and a module operation never does.
+func (s WorkspaceService) requireStarted(sel Selector) error {
+	o, err := s.observeBinding(sel)
+	if err != nil {
+		return err
+	}
+	if !o.bound {
+		return WithHint(fmt.Errorf("%w: environment %q has never been started", ErrNotRunning, o.cfg.EnvironmentName),
+			"run odooboat up")
+	}
+	return nil
+}
+
+// notInstalledError refuses modules that must be installed in db.
+func notInstalledError(names []string, db string) error {
+	return WithHint(fmt.Errorf("%w: %s not installed in database %q", ErrModule, describeModules(names), db),
+		"odooboat module install "+strings.Join(names, " "))
+}
+
+// noReadableResult is the error of a helper that died.
+func noReadableResult(out jobOutput) error {
+	return fmt.Errorf("%w: the helper wrote no readable result (exit %d)", ErrModule, out.ExitCode)
+}
+
 // runModules is the module operation shared by the three actions (ADR 0013).
 func (s WorkspaceService) runModules(ctx context.Context, action ModuleAction, op Operation, req ModuleRequest) (ModuleResult, error) {
 	result := ModuleResult{Action: action, Modules: []ModuleReport{}, Messages: []ModuleMessage{}, Problems: []string{}, Warnings: []string{}}
@@ -185,15 +210,8 @@ func (s WorkspaceService) runModules(ctx context.Context, action ModuleAction, o
 	if err != nil {
 		return result, err
 	}
-	// withEnvironment binds an unbound environment; a module operation
-	// never does.
-	o, err := s.observeBinding(req.Selector)
-	if err != nil {
+	if err := s.requireStarted(req.Selector); err != nil {
 		return result, err
-	}
-	if !o.bound {
-		return result, WithHint(fmt.Errorf("%w: environment %q has never been started", ErrNotRunning, o.cfg.EnvironmentName),
-			"run odooboat up")
 	}
 	tracker := newTracker(req.Reporter)
 	err = s.withEnvironment(ctx, req.Selector, op, req.Wait, req.Reporter, func(ctx context.Context, env LockedEnvironment) error {
@@ -220,7 +238,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if err != nil {
 		return err
 	}
-	if states, err = b.resetTransient(ctx, pg, db, states, result); err != nil {
+	if states, err = b.resetTransient(ctx, pg, db, states, &result.Warnings); err != nil {
 		return err
 	}
 
@@ -245,8 +263,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 		}
 	}
 	if len(notInstalled) > 0 {
-		return WithHint(fmt.Errorf("%w: %s not installed in database %q", ErrModule, describeModules(notInstalled), db),
-			"odooboat module install "+strings.Join(notInstalled, " "))
+		return notInstalledError(notInstalled, db)
 	}
 	if len(pending) == 0 {
 		result.OK, result.URL = true, odooURL(odoo)
@@ -325,7 +342,7 @@ func (b boundEnvironment) moduleStates(ctx context.Context, pg runtime.Container
 // resetTransient resets the states a run that died left (ADR 0013 A1.1)
 // and returns the states as the reset left them.
 func (b boundEnvironment) resetTransient(ctx context.Context, pg runtime.ContainerInfo, db string, states []moduleState,
-	result *ModuleResult) ([]moduleState, error) {
+	warnings *[]string) ([]moduleState, error) {
 	var names []string
 	for _, st := range states {
 		if strings.HasPrefix(st.State, "to ") {
@@ -338,7 +355,7 @@ func (b boundEnvironment) resetTransient(ctx context.Context, pg runtime.Contain
 	if _, err := b.runSQL(ctx, pg, db, resetModuleStatesScript, nil); err != nil {
 		return nil, err
 	}
-	result.Warnings = append(result.Warnings, fmt.Sprintf("%s left in a transient state by an interrupted run and %s reset",
+	*warnings = append(*warnings, fmt.Sprintf("%s left in a transient state by an interrupted run and %s reset",
 		describeModules(names), map[bool]string{true: "was", false: "were"}[len(names) == 1]))
 	reset := slices.Clone(states)
 	for i, st := range reset {
@@ -365,7 +382,7 @@ func describeModules(names []string) string {
 func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput, requested []string, unchanged map[string]ModuleReport) (bool, error) {
 	var report helperModuleReport
 	if err := json.Unmarshal(out.Stdout, &report); err != nil || report.Protocol != helperProtocol {
-		return false, fmt.Errorf("%w: the helper wrote no readable result (exit %d)", ErrModule, out.ExitCode)
+		return false, noReadableResult(out)
 	}
 	var reports []ModuleReport
 	for _, m := range report.Modules {
