@@ -102,6 +102,8 @@ type pgFake struct {
 	tarExit int
 	// modules is the ir_module_module table every database shares.
 	modules map[string]*fakeModule
+	// helperCommands are the commands the image's helper knows.
+	helperCommands []string
 }
 
 type adaptCall struct {
@@ -112,7 +114,7 @@ type adaptCall struct {
 func newPGFake(dbs map[string]*fakeDatabase) *pgFake {
 	return &pgFake{dbs: dbs, filestores: map[string]bool{}, records: map[string]bool{},
 		roles: map[string]bool{}, recordContent: map[string]string{}, sessions: map[string]int{},
-		loads: map[string]string{}, extracted: map[string][]string{}}
+		loads: map[string]string{}, extracted: map[string][]string{}, helperCommands: []string{"module", "test"}}
 }
 
 // databases installs a pgFake over dbs on the fixture's engine.
@@ -126,6 +128,12 @@ func (f *lifecycleFixture) databases(dbs map[string]*fakeDatabase) *pgFake {
 func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 	if len(req.Cmd) == 0 {
 		return "", 0
+	}
+	if n := len(req.Cmd); n > 1 && req.Cmd[n-1] == "--help" && slices.Contains(req.Cmd, envspec.HelperPath) {
+		if !slices.Contains(p.helperCommands, req.Cmd[n-2]) {
+			return "invalid choice: '" + req.Cmd[n-2] + "'\n", 2
+		}
+		return "usage\n", 0
 	}
 	if slices.Contains(req.Cmd, envspec.HelperPath) && slices.Contains(req.Cmd, "records") {
 		records := map[string]json.RawMessage{}
