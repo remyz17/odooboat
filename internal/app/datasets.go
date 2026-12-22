@@ -44,10 +44,11 @@ func datasetState(d databaseInfo) DatasetState {
 	switch {
 	case !d.AllowConnections:
 		return DatasetClosed
+	// Before the owner: a test run's dataset stays hidden while it runs.
+	case strings.HasPrefix(d.Name, throwawayPrefix):
+		return DatasetThrowaway
 	case strings.HasPrefix(d.Name, "ob-restore-") || d.Owner == envspec.StagingRole:
 		return DatasetPreparing
-	case strings.HasPrefix(d.Name, "ob-test-"):
-		return DatasetThrowaway
 	}
 	return DatasetReady
 }

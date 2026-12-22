@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -209,7 +207,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
 		return err
 	}
-	tmp, err := restoreName(dbs)
+	tmp, err := reservedName(config.ReservedDatabasePrefixes[1], dbs)
 	if err != nil {
 		return err
 	}
@@ -320,21 +318,6 @@ func restoreSource(req RestoreDatabaseRequest) string {
 		source += " + " + filepath.Base(req.Filestore)
 	}
 	return source
-}
-
-// restoreName picks an ob-restore- name not in dbs.
-func restoreName(dbs []databaseInfo) (string, error) {
-	for range 2 {
-		b := make([]byte, 4)
-		if _, err := rand.Read(b); err != nil {
-			return "", err
-		}
-		name := config.ReservedDatabasePrefixes[1] + hex.EncodeToString(b)
-		if !slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == name }) {
-			return name, nil
-		}
-	}
-	return "", fmt.Errorf("%w: no free restore name", ErrDatabase)
 }
 
 // loadDatabase streams the database part into tmp, in the postgres container.
