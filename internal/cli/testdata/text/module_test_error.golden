@@ -1,0 +1,5 @@
+ob-test-4f2a9c01  ✗ test run failed
+  sale_custom   no tests
+  error ParseError: bad view
+    Traceback (most recent call last):
+      File "x.py", line 1

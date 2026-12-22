@@ -148,11 +148,13 @@ func (d Dependencies) datasets() DatasetService {
 	return d.Datasets
 }
 
-// ModuleService is the module operations the CLI drives (ADR 0013).
+// ModuleService is the module operations the CLI drives (ADR 0013,
+// ADR 0014).
 type ModuleService interface {
 	ModuleInstall(ctx context.Context, req app.ModuleRequest) (app.ModuleResult, error)
 	ModuleUpdate(ctx context.Context, req app.ModuleRequest) (app.ModuleResult, error)
 	ModuleUninstall(ctx context.Context, req app.ModuleRequest) (app.ModuleResult, error)
+	ModuleTest(ctx context.Context, req app.ModuleTestRequest) (app.ModuleTestResult, error)
 }
 
 func (d Dependencies) modules() ModuleService {
