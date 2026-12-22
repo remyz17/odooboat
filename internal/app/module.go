@@ -240,6 +240,9 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if err != nil {
 		return err
 	}
+	if err := b.requireHelperCommand(ctx, odoo, "module"); err != nil {
+		return err
+	}
 	db, err := b.moduleDatabase(ctx, pg, req)
 	if err != nil {
 		return err

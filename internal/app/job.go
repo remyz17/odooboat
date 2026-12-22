@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/remyz17/odooboat/internal/envspec"
@@ -150,4 +151,23 @@ func removeLeftoverJobs(ctx context.Context, containers runtime.ContainerStore, 
 			Action: ActionOf(StepRemove, OutcomeDone)})
 	}
 	return removed, nil
+}
+
+// requireHelperCommand refuses an image built before the helper had
+// command, before anything changes (ADR 0014 §7): argparse exits 2 on a
+// command it does not know.
+func (b boundEnvironment) requireHelperCommand(ctx context.Context, odoo runtime.ContainerInfo, command string) error {
+	var stderr bytes.Buffer
+	result, err := b.containers.ExecContainer(ctx, odoo.ID, runtime.ExecRequest{
+		Cmd: []string{envspec.Entrypoint, "python", "-I", envspec.HelperPath, command, "--help"}, Stderr: &stderr})
+	switch {
+	case err != nil:
+		return err
+	case result.ExitCode == 0:
+		return nil
+	case result.ExitCode == 2:
+		return WithHint(fmt.Errorf("%w: the image of environment %q has no %s command", ErrConflict, b.cfg.EnvironmentName, command),
+			"run odooboat up to rebuild the environment image, then retry")
+	}
+	return fmt.Errorf("%w: the helper exited %d: %s", ErrModule, result.ExitCode, strings.TrimSpace(stderr.String()))
 }

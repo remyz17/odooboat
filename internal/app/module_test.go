@@ -363,6 +363,21 @@ func TestModuleConfigDrift(t *testing.T) {
 	}
 }
 
+func TestModuleOldImage(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.helperCommands = nil
+	f.pg.modules["stock"] = &fakeModule{state: "to upgrade"}
+	f.engine.calls = nil
+	_, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrConflict) || Hint(err) != "run odooboat up to rebuild the environment image, then retry" {
+		t.Fatalf("err = %v, hint %q", err, Hint(err))
+	}
+	// Nothing changed: no stop, no job, and no reset of the states.
+	if len(f.engine.calls) != 0 || len(f.requests) != 0 {
+		t.Errorf("calls = %v, requests = %v", f.engine.calls, f.requests)
+	}
+}
+
 func TestModuleReservedDatabase(t *testing.T) {
 	f := newModuleFixture(t)
 	f.pg.dbs["ob-test-x"] = odooDatabase("18.0.1.3")
