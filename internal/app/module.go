@@ -123,6 +123,9 @@ type helperModuleReport struct {
 	MessagesTruncated int             `json:"messages_truncated"`
 	Error             *ModuleError    `json:"error"`
 	Problems          []string        `json:"problems"`
+	// Unfinished: the action was cut short, by sys.exit() for instance,
+	// and Odoo may not have reset the states of the modules.
+	Unfinished bool `json:"unfinished"`
 }
 
 // moduleState is a row of ir_module_module.
@@ -277,7 +280,11 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 		}
 	}
 
-	desired, job, err := s.jobFor(je, "module", helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
+	desired, err := s.desiredFor(je)
+	if err != nil {
+		return err
+	}
+	job, err := je.jobFor(desired, "module", helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
 		Modules: pending, Confirmed: confirmed})
 	if err != nil {
 		return err
@@ -378,7 +385,7 @@ func describeModules(names []string) string {
 }
 
 // applyModuleReport fills result from the helper's output and returns
-// whether the helper reported, and the error the operation ends with.
+// whether the helper finished, and the error the operation ends with.
 func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput, requested []string, unchanged map[string]ModuleReport) (bool, error) {
 	var report helperModuleReport
 	if err := json.Unmarshal(out.Stdout, &report); err != nil || report.Protocol != helperProtocol {
@@ -397,13 +404,13 @@ func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput,
 	result.Problems = append(result.Problems, report.Problems...)
 	switch {
 	case report.OK:
-		return true, nil
+		return !report.Unfinished, nil
 	case report.Error != nil:
-		return true, fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message)
+		return !report.Unfinished, fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message)
 	case len(report.Problems) > 0:
-		return true, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
+		return !report.Unfinished, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
 	}
-	return true, fmt.Errorf("%w: module %s failed (exit %d)", ErrModule, action, out.ExitCode)
+	return !report.Unfinished, fmt.Errorf("%w: module %s failed (exit %d)", ErrModule, action, out.ExitCode)
 }
 
 // mergeModuleReports lists the requested modules in request order, from

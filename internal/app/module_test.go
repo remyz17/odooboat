@@ -24,6 +24,9 @@ type fakeModule struct {
 func (p *pgFake) moduleSQL(call sqlCall) (string, int, bool) {
 	switch call.script {
 	case moduleStatesScript:
+		if p.failStates {
+			return "ERROR: injected\n", 1, true
+		}
 		wanted := strings.Split(call.vars["modules"], ",")
 		type row struct {
 			Name    string `json:"name"`
@@ -303,11 +306,32 @@ func TestModuleUpdateNoResult(t *testing.T) {
 	}
 }
 
+// A sys.exit() in module code escapes Odoo's own reset of the states.
+func TestModuleUpdateUnfinished(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) {
+		return testReport(unfinished), "", 1
+	}
+	f.engine.calls = nil
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrModule) || !strings.Contains(err.Error(), "SystemExit") {
+		t.Fatalf("err = %v", err)
+	}
+	if !slices.Contains(f.engine.calls, "sql reset") || len(result.Modules) != 1 || result.Modules[0].After != "installed" {
+		t.Errorf("calls = %v, result = %+v", f.engine.calls, result)
+	}
+}
+
 func TestModuleUpdateInterrupted(t *testing.T) {
 	f := newModuleFixture(t)
 	f.engine.jobBlock = make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(30*time.Millisecond, cancel)
+	defer cancel()
+	run := f.engine.jobRun
+	f.engine.jobRun = func(spec runtime.ContainerSpec, files map[string][]byte) (string, string, int) {
+		time.AfterFunc(10*time.Millisecond, cancel) // once the job runs, however slow the machine
+		return run(spec, files)
+	}
 	f.engine.calls = nil
 	result, err := f.run(ctx, ModuleActionUpdate, "demo", "sale")
 	if !errors.Is(err, context.Canceled) {
