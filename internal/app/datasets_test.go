@@ -416,6 +416,9 @@ func TestDatasetState(t *testing.T) {
 	}{
 		{databaseInfo{"demo", "odoo", true}, DatasetReady},
 		{databaseInfo{"ob-test-1", "odoo", true}, DatasetThrowaway},
+		// Hidden while a test run uses it: a throwaway dataset all the same.
+		{databaseInfo{"ob-test-1", envspec.StagingRole, true}, DatasetThrowaway},
+		{databaseInfo{"ob-test-1", envspec.StagingRole, false}, DatasetClosed},
 		{databaseInfo{"ob-restore-1", "odoo", true}, DatasetPreparing},
 		{databaseInfo{"demo", envspec.StagingRole, true}, DatasetPreparing},
 		{databaseInfo{"ob-test-1", "odoo", false}, DatasetClosed},

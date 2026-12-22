@@ -207,43 +207,8 @@ func validDatasetName(name string) error {
 // database in preparation.
 func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment, pg, odoo runtime.ContainerInfo,
 	name string, opts DatasetCreateOptions, odooArgs []string, t *tracker) (string, error) {
-	dbs, err := b.listDatabases(ctx, pg)
+	run, series, err := s.prepareDataset(ctx, b, pg, odoo, name, opts, odooArgs, t)
 	if err != nil {
-		return "", err
-	}
-	if i := slices.IndexFunc(dbs, func(d databaseInfo) bool { return d.Name == name }); i >= 0 {
-		state := ""
-		if st := datasetState(dbs[i]); st != DatasetReady {
-			state = " (" + string(st) + ")"
-		}
-		return "", WithHint(fmt.Errorf("%w: database %q already exists%s", ErrConflict, name, state), "odooboat db list")
-	}
-	// A stale filestore or record would be taken for the new dataset's.
-	parts, err := b.datasetParts(ctx, pg, odoo, name)
-	if err != nil {
-		return "", err
-	}
-	if !parts.none() {
-		if _, err := b.dropDataset(ctx, pg, odoo, name, parts, t); err != nil {
-			return "", err
-		}
-	}
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
-		return "", err
-	}
-
-	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: name})
-	report, log, err := b.runCreateHelper(ctx, odoo, name, opts, odooArgs)
-	if ctx.Err() != nil {
-		run.finish(ctx, ctx.Err())
-		return "", leftInPreparation("creation", name, ctx.Err())
-	}
-	if err != nil {
-		run.finish(ctx, err)
-		err = b.cleanUpCreation(ctx, pg, odoo, name, err, t)
-		if log != "" {
-			err = fmt.Errorf("%w\nlast lines of Odoo's log:\n%s", err, log)
-		}
 		return "", err
 	}
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, publishScript,
@@ -252,15 +217,63 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 		return "", b.cleanUpCreation(ctx, pg, odoo, name, err, t)
 	}
 	if err := b.writeRecord(ctx, odoo, name, datasetRecord{
-		Schema: 1, Origin: recordOrigin{Kind: "created", Time: time.Now().UTC()}, Odooboat: s.version, Series: report.Series,
+		Schema: 1, Origin: recordOrigin{Kind: "created", Time: time.Now().UTC()}, Odooboat: s.version, Series: series,
 	}); err != nil {
 		// The dataset is published and usable; only its provenance is lost.
 		run.finish(ctx, err)
-		return report.Series, WithHint(fmt.Errorf("database %q was created, but its record could not be written: %w", name, err),
+		return series, WithHint(fmt.Errorf("database %q was created, but its record could not be written: %w", name, err),
 			"db list will show its provenance as unknown")
 	}
 	run.finishAs(OutcomeDone)
-	return report.Series, nil
+	return series, nil
+}
+
+// prepareDataset creates dataset name, hidden from Odoo, up to its
+// publication, and returns its series and the create step, still open. On
+// an error the step is finished, and what was created is removed unless
+// ctx was cancelled.
+func (s WorkspaceService) prepareDataset(ctx context.Context, b boundEnvironment, pg, odoo runtime.ContainerInfo,
+	name string, opts DatasetCreateOptions, odooArgs []string, t *tracker) (*stepRun, string, error) {
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return nil, "", err
+	}
+	if i := slices.IndexFunc(dbs, func(d databaseInfo) bool { return d.Name == name }); i >= 0 {
+		state := ""
+		if st := datasetState(dbs[i]); st != DatasetReady {
+			state = " (" + string(st) + ")"
+		}
+		return nil, "", WithHint(fmt.Errorf("%w: database %q already exists%s", ErrConflict, name, state), "odooboat db list")
+	}
+	// A stale filestore or record would be taken for the new dataset's.
+	parts, err := b.datasetParts(ctx, pg, odoo, name)
+	if err != nil {
+		return nil, "", err
+	}
+	if !parts.none() {
+		if _, err := b.dropDataset(ctx, pg, odoo, name, parts, t); err != nil {
+			return nil, "", err
+		}
+	}
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
+		return nil, "", err
+	}
+
+	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: name})
+	report, log, err := b.runCreateHelper(ctx, odoo, name, opts, odooArgs)
+	if ctx.Err() != nil {
+		run.finish(ctx, ctx.Err())
+		return nil, "", leftInPreparation("creation", name, ctx.Err())
+	}
+	if err != nil {
+		run.finish(ctx, err)
+		err = b.cleanUpCreation(ctx, pg, odoo, name, err, t)
+		if log != "" {
+			err = fmt.Errorf("%w\nlast lines of Odoo's log:\n%s", err, log)
+		}
+		return nil, "", err
+	}
+	return run, report.Series, nil
 }
 
 // runCreateHelper runs the helper create command and returns its report;
