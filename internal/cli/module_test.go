@@ -18,6 +18,14 @@ type fakeModules struct {
 	actions  []app.ModuleAction
 	result   app.ModuleResult
 	err      error
+
+	testRequests []app.ModuleTestRequest
+	testResult   app.ModuleTestResult
+}
+
+func (f *fakeModules) ModuleTest(_ context.Context, req app.ModuleTestRequest) (app.ModuleTestResult, error) {
+	f.testRequests = append(f.testRequests, req)
+	return f.testResult, f.err
 }
 
 func (f *fakeModules) run(ctx context.Context, action app.ModuleAction, req app.ModuleRequest) (app.ModuleResult, error) {
@@ -144,5 +152,58 @@ func TestModuleExitCodes(t *testing.T) {
 		if c.err == context.Canceled && !strings.Contains(r.stderr, "error: interrupted") {
 			t.Errorf("interrupted: stderr %q", r.stderr)
 		}
+	}
+}
+
+func TestModuleTestArgs(t *testing.T) {
+	fake := &fakeModules{}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "expected at least one module name"},
+		{[]string{"Sale"}, "invalid module name"},
+		{[]string{"sale", "-d", "demo", "--keep"}, "--keep applies to a throwaway database, not to -d"},
+		{[]string{"sale", "-d", "demo", "--demo"}, "--demo applies to a throwaway database, not to -d"},
+		{[]string{"sale", "--tags", ""}, "--tags needs a value, such as /sale:TestSale.test_total"},
+	} {
+		r := runModules(t, fake, append([]string{"module", "test"}, c.args...)...)
+		if r.code != ExitUsage || !strings.Contains(r.stderr, c.want) {
+			t.Errorf("%v: exit %d, stderr %q", c.args, r.code, r.stderr)
+		}
+	}
+	if len(fake.testRequests) != 0 {
+		t.Fatalf("requests = %+v", fake.testRequests)
+	}
+	if r := runModules(t, fake, "module", "test", "sale", "crm", "--tags", "/sale:T", "--demo", "--keep"); r.code != 0 {
+		t.Fatalf("exit %d, stderr %q", r.code, r.stderr)
+	}
+	req := fake.testRequests[0]
+	if strings.Join(req.Modules, ",") != "sale,crm" || req.Tags != "/sale:T" || !req.Demo || !req.Keep || req.Database != "" ||
+		req.Wait != lockWait || req.Reporter == nil {
+		t.Errorf("request = %+v", req)
+	}
+	if r := runModules(t, fake, "module", "test", "sale", "-d", "demo"); r.code != 0 || fake.testRequests[1].Database != "demo" {
+		t.Errorf("exit %d, requests = %+v", r.code, fake.testRequests)
+	}
+}
+
+func TestModuleTestExitCodes(t *testing.T) {
+	err := fmt.Errorf("%w: 1 failed of 3 tests", app.ErrTests)
+	fake := &fakeModules{testResult: app.ModuleTestResult{Database: "ob-test-1", Ran: true}, err: err}
+	r := runModules(t, fake, "--output", "json", "module", "test", "sale")
+	var decoded struct {
+		Database string `json:"database"`
+	}
+	if r.code != ExitError || json.Unmarshal([]byte(r.stdout), &decoded) != nil || decoded.Database != "ob-test-1" ||
+		!strings.Contains(r.stderr, "1 failed of 3 tests") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if ErrorCode(err) != "tests" {
+		t.Errorf("code = %s", ErrorCode(err))
+	}
+	fake = &fakeModules{err: app.ErrConflict}
+	if r := runModules(t, fake, "--output", "json", "module", "test", "sale"); r.code != ExitConflict || r.stdout != "" {
+		t.Errorf("refusal: exit %d, stdout %q", r.code, r.stdout)
 	}
 }

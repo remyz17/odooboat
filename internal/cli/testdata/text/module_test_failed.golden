@@ -1,0 +1,20 @@
+ob-test-4f2a9c01  ✗ tests failed
+  sale_custom   40 passed, 2 failed, 1 error, 3 skipped   12.4s
+  crm           1 passed                                  0.0s
+  FAIL TestDiscount.test_rounding   sale_custom/tests/test_discount.py:57
+    AssertionError: 10.01 != 10.0
+    Traceback (most recent call last):
+      File "test_discount.py", line 57
+  FAIL TestDiscount.test_all (i=1)   sale_custom/tests/test_discount.py:70
+    AssertionError: lists differ
+    - a
+    + b
+  ERROR TestSetup.setUpClass   sale_custom/tests/test_setup.py:9
+    the tests of this class did not run
+    RuntimeError: setup boom
+  3 more failures were dropped
+  skipped 2: Chrome executable not found
+  skipped 1: needs demo data
+    TestDemo: the tests of this class did not run
+  error odoo.addons.sale_custom.models: logged by a test
+  other messages: mail 4

@@ -345,3 +345,45 @@ func TestModuleText(t *testing.T) {
 		})
 	}
 }
+
+func TestModuleTestText(t *testing.T) {
+	passed := app.ModuleTestResult{Environment: "dev", Database: "ob-test-4f2a9c01", Throwaway: true, Kept: true, OK: true,
+		URL: "http://127.0.0.1:54321",
+		Modules: []app.ModuleTestReport{
+			{Name: "sale_custom", Requested: true, State: "installed", TestCounts: app.TestCounts{Run: 41, Passed: 41, Duration: 12.41}}}}
+	failed := app.ModuleTestResult{Environment: "dev", Database: "ob-test-4f2a9c01", Throwaway: true,
+		Modules: []app.ModuleTestReport{
+			{Name: "sale_custom", Requested: true, State: "installed",
+				TestCounts: app.TestCounts{Run: 45, Passed: 40, Failed: 2, Errors: 1, Skipped: 3, Duration: 12.4}},
+			{Name: "crm", TestCounts: app.TestCounts{Run: 1, Passed: 1, Duration: 0.04}}},
+		Failures: []app.TestFailure{
+			{Test: "TestDiscount.test_rounding", Module: "sale_custom", Phase: "at_install", Kind: "failure", File: "tests/test_discount.py", Line: 57,
+				Message: "AssertionError: 10.01 != 10.0", Traceback: "Traceback (most recent call last):\n  File \"test_discount.py\", line 57"},
+			{Test: "TestDiscount.test_all (i=1)", Module: "sale_custom", Phase: "at_install", Kind: "failure", File: "tests/test_discount.py", Line: 70,
+				Message: "AssertionError: lists differ\n- a\n+ b"},
+			{Test: "TestSetup.setUpClass", Module: "sale_custom", Phase: "post_install", Kind: "error", File: "tests/test_setup.py", Line: 9,
+				Message: "RuntimeError: setup boom"}},
+		FailuresTruncated: 3,
+		Skips: []app.TestSkip{
+			{Reason: "Chrome executable not found", Count: 2, Tests: []string{"TestUi.test_a", "TestUi.test_b"}},
+			{Reason: "needs demo data", Count: 1, Tests: []string{"TestDemo.setUpClass"}}},
+		Messages: []app.ModuleMessage{
+			{Level: "error", Logger: "odoo.addons.sale_custom.models", Module: "sale_custom", Message: "logged by a test", Count: 1},
+			{Level: "warning", Logger: "odoo.addons.mail", Module: "mail", Message: "deprecated", Count: 4}}}
+	noTests := app.ModuleTestResult{Environment: "dev", Database: "demo", OK: true, URL: "http://127.0.0.1:54321",
+		Modules:  []app.ModuleTestReport{{Name: "sale_custom", Requested: true, State: "installed"}},
+		Warnings: []string{"no test ran for module sale_custom", `database "demo" was updated by the test run`}}
+	loadError := app.ModuleTestResult{Environment: "dev", Database: "ob-test-4f2a9c01", Throwaway: true,
+		Modules: []app.ModuleTestReport{{Name: "sale_custom", Requested: true, State: "uninstalled"}},
+		Error:   &app.ModuleError{Type: "ParseError", Message: "bad view", Traceback: "Traceback (most recent call last):\n  File \"x.py\", line 1"}}
+	for name, result := range map[string]app.ModuleTestResult{"module_test_passed": passed, "module_test_failed": failed,
+		"module_test_no_tests": noTests, "module_test_error": loadError} {
+		t.Run(name, func(t *testing.T) {
+			goldenText(t, name, renderText(t, moduleTestText(result), unicodeCaps))
+		})
+	}
+	// A helper that died left no failure to show: the run failed, not a test.
+	if got := renderText(t, moduleTestText(app.ModuleTestResult{Database: "demo"}), unicodeCaps); !strings.Contains(got, "test run failed") {
+		t.Errorf("died: %q", got)
+	}
+}

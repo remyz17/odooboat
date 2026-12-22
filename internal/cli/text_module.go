@@ -57,13 +57,22 @@ func (m moduleText) RenderText(p *ui.Printer) error {
 	for _, r := range m.Modules {
 		listed[r.Name] = true
 	}
+	writeOutcome(p, listed, m.Messages, m.MessagesTruncated, m.Error, m.Problems)
+	p.Warnings(m.Warnings)
+	return p.Err()
+}
+
+// writeOutcome writes what Odoo logged for the listed modules, a count of
+// the other messages per module, then the error and the problems.
+func writeOutcome(p *ui.Printer, listed map[string]bool, messages []app.ModuleMessage, truncated int,
+	failure *app.ModuleError, problems []string) {
 	others := map[string]int{}
-	for _, msg := range m.Messages {
+	for _, msg := range messages {
 		if !listed[msg.Module] {
 			others[msg.Module] += msg.Count
 			continue
 		}
-		m.message(p, msg)
+		writeMessage(p, msg)
 	}
 	if len(others) > 0 {
 		names := make([]string, 0, len(others))
@@ -84,23 +93,21 @@ func (m moduleText) RenderText(p *ui.Printer) error {
 			}
 			parts[i] = label + " " + strconv.Itoa(others[name])
 		}
-		m.line(p, "other messages: "+strings.Join(parts, ", "))
+		writeLine(p, "other messages: "+strings.Join(parts, ", "))
 	}
-	if m.MessagesTruncated > 0 {
-		m.line(p, fmt.Sprintf("%d more distinct messages were dropped; -o json has the 200 kept", m.MessagesTruncated))
+	if truncated > 0 {
+		writeLine(p, fmt.Sprintf("%d more distinct messages were dropped; -o json has the 200 kept", truncated))
 	}
-	if m.Error != nil {
-		m.line(p, p.Styled("error", ui.ToneFailed)+" "+m.Error.Type+": "+m.Error.Message)
-		m.indented(p, m.Error.Traceback)
+	if failure != nil {
+		writeLine(p, p.Styled("error", ui.ToneFailed)+" "+failure.Type+": "+failure.Message)
+		writeBlock(p, failure.Traceback)
 	}
-	for _, problem := range m.Problems {
-		m.line(p, p.Styled("problem", ui.ToneFailed)+" "+problem)
+	for _, problem := range problems {
+		writeLine(p, p.Styled("problem", ui.ToneFailed)+" "+problem)
 	}
-	p.Warnings(m.Warnings)
-	return p.Err()
 }
 
-func (moduleText) message(p *ui.Printer, msg app.ModuleMessage) {
+func writeMessage(p *ui.Printer, msg app.ModuleMessage) {
 	tone := ui.ToneWarn
 	if slices.Contains([]string{"error", "critical"}, msg.Level) {
 		tone = ui.ToneFailed
@@ -109,20 +116,20 @@ func (moduleText) message(p *ui.Printer, msg app.ModuleMessage) {
 	if msg.Count > 1 {
 		text += fmt.Sprintf(" (%d times)", msg.Count)
 	}
-	moduleText{}.line(p, text)
-	moduleText{}.indented(p, msg.Traceback)
+	writeLine(p, text)
+	writeBlock(p, msg.Traceback)
 }
 
-// line writes one line of the result, indented as rows are.
-func (moduleText) line(p *ui.Printer, text string) {
+// writeLine writes one line of the result, indented as rows are.
+func writeLine(p *ui.Printer, text string) {
 	first, rest, _ := strings.Cut(text, "\n")
 	p.Rows([]string{first})
-	moduleText{}.indented(p, rest)
+	writeBlock(p, rest)
 }
 
-// indented writes a block such as a traceback two spaces deeper than a
+// writeBlock writes a block such as a traceback two spaces deeper than a
 // line.
-func (moduleText) indented(p *ui.Printer, block string) {
+func writeBlock(p *ui.Printer, block string) {
 	if block == "" {
 		return
 	}
