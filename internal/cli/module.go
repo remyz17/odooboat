@@ -91,6 +91,8 @@ func newModuleTestCommand(deps Dependencies, global *globalFlags) *cobra.Command
 			"a new database, dropped at the end, and Odoo keeps running meanwhile.\n\n" +
 			"With --database, the tests run on that database, where the modules must be\n" +
 			"installed: it is updated, and Odoo is stopped during the run.\n\n" +
+			"Only the modules that the run installs or updates are tested: --tags cannot select\n" +
+			"tests of another module already installed on the --database.\n\n" +
 			"Tests that need a browser are skipped, and the result lists them.",
 		Args: moduleArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

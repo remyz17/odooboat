@@ -102,6 +102,8 @@ type pgFake struct {
 	tarExit int
 	// modules is the ir_module_module table every database shares.
 	modules map[string]*fakeModule
+	// failStates makes reading the module states fail.
+	failStates bool
 	// helperCommands are the commands the image's helper knows.
 	helperCommands []string
 }

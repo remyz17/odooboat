@@ -116,7 +116,7 @@ func TestModuleTestThrowaway(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(f.raw) != 1 || !regexp.MustCompile(
-		`^\{"protocol":1,"database":"ob-test-[0-9a-f]{8}","modules":\["crm"\],"mode":"install","tags":""\}$`).MatchString(f.raw[0]) {
+		`^\{"protocol":1,"database":"ob-test-[0-9a-f]{8}","modules":\["crm"\],"update":\[\],"tags":""\}$`).MatchString(f.raw[0]) {
 		t.Errorf("requests = %v", f.raw)
 	}
 	if f.owner != envspec.StagingRole {
@@ -296,11 +296,11 @@ func TestModuleTestDropFails(t *testing.T) {
 
 func TestModuleTestExisting(t *testing.T) {
 	f := newTestFixture(t, testReport(nil))
-	result, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"sale"}, Database: "demo", Tags: "/sale:T"})
+	result, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"sale"}, Database: "demo", Tags: "slow"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"protocol":1,"database":"demo","modules":["sale"],"mode":"update","tags":"/sale:T"}`; !slices.Equal(f.raw, []string{want}) {
+	if want := `{"protocol":1,"database":"demo","modules":["sale"],"update":["sale"],"tags":"slow"}`; !slices.Equal(f.raw, []string{want}) {
 		t.Errorf("requests = %v", f.raw)
 	}
 	odoo, job := f.odooName(), f.jobName()
@@ -394,6 +394,82 @@ func TestModuleTestDatabaseWithKeep(t *testing.T) {
 		f.pg.calls = nil
 		if _, err := f.test(context.Background(), req); !errors.Is(err, ErrModule) || len(f.pg.calls) != 0 {
 			t.Errorf("err = %v after %d queries", err, len(f.pg.calls))
+		}
+	}
+}
+
+func TestModuleTestUpdatesInstalledModules(t *testing.T) {
+	f := newTestFixture(t, testReport(nil))
+	// The creation installed sale, as an auto_install module on 19.0.
+	if _, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm", "sale"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.raw) != 1 || !strings.Contains(f.raw[0], `"modules":["crm","sale"],"update":["sale"]`) {
+		t.Errorf("requests = %v", f.raw)
+	}
+}
+
+func TestModuleTestStatesUnreadable(t *testing.T) {
+	f := newTestFixture(t, testReport(nil))
+	f.pg.modules = nil
+	f.pg.failStates = true
+	_, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}, Keep: true})
+	if err == nil || len(f.raw) != 0 {
+		t.Fatalf("err = %v, jobs = %v", err, f.raw)
+	}
+	if left := f.throwaways(); len(left) != 0 {
+		t.Errorf("left: %v", left)
+	}
+}
+
+func unfinished(r map[string]any) {
+	r["ok"], r["unfinished"], r["modules"], r["totals"] = false, true, []any{}, map[string]any{}
+	r["error"] = map[string]any{"type": "SystemExit", "message": "3", "traceback": "tb"}
+}
+
+// A helper that reports a sys.exit() ended before Odoo reset the states.
+func TestModuleTestUnfinished(t *testing.T) {
+	f := newTestFixture(t, testReport(unfinished))
+	result, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"sale"}, Database: "demo"})
+	if !errors.Is(err, ErrModule) || !strings.Contains(err.Error(), "SystemExit") {
+		t.Fatalf("err = %v", err)
+	}
+	reset, start := slices.Index(f.engine.calls, "sql reset"), slices.Index(f.engine.calls, "start "+f.odooName())
+	if reset < 0 || start < reset {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+	if len(result.Modules) != 1 || result.Modules[0].State != "installed" || result.Error == nil {
+		t.Errorf("result = %+v", result)
+	}
+
+	f = newTestFixture(t, testReport(unfinished))
+	result, err = f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}, Keep: true})
+	if !errors.Is(err, ErrModule) || !slices.Contains(f.engine.calls, "sql reset") || !result.Kept || len(result.Modules) != 1 {
+		t.Errorf("keep: err = %v, calls = %v, result = %+v", err, f.engine.calls, result)
+	}
+}
+
+func TestModuleTestTagsOfAnotherModule(t *testing.T) {
+	const warning = "no test ran for module sale, which --tags names: a run tests only the modules it installs or updates"
+	f := newTestFixture(t, testReport(nil))
+	result, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}, Tags: "/sale,/crm:TestX,-/web,slow"})
+	if err != nil || !slices.Equal(result.Warnings, []string{warning}) {
+		t.Errorf("err = %v, warnings = %q", err, result.Warnings)
+	}
+	f = newTestFixture(t, testReport(noTests("crm")))
+	result, err = f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}, Tags: "/sale"})
+	if !errors.Is(err, ErrTests) || !slices.Equal(result.Warnings, []string{warning}) {
+		t.Errorf("err = %v, warnings = %q", err, result.Warnings)
+	}
+}
+
+func TestTaggedModules(t *testing.T) {
+	for tags, want := range map[string][]string{
+		"/sale": {"sale"}, "slow/sale:TestA.test_b,+/crm.test_c,/sale": {"sale", "crm"}, "-/sale,standard,:TestA": nil,
+		"/crm:TestA.test_b[/x,/y]": {"crm"}, "/srv/addons/sale/tests/test_a.py": nil,
+	} {
+		if got := taggedModules(tags); !slices.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", tags, got, want)
 		}
 	}
 }

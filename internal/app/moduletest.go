@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/remyz17/odooboat/internal/config"
+	"github.com/remyz17/odooboat/internal/envspec"
+	"github.com/remyz17/odooboat/internal/runtime"
 )
 
 // ErrTests: the tests ran and are not green, or none matched (ADR 0014 §6).
@@ -109,8 +112,9 @@ type helperTestRequest struct {
 	Protocol int      `json:"protocol"`
 	Database string   `json:"database"`
 	Modules  []string `json:"modules"`
-	Mode     string   `json:"mode"` // install or update
-	Tags     string   `json:"tags"`
+	// Update are the modules already installed; the others are installed.
+	Update []string `json:"update"`
+	Tags   string   `json:"tags"`
 }
 
 // helperTestReport is the result of the helper's test command.
@@ -126,6 +130,7 @@ type helperTestReport struct {
 	MessagesTruncated int                `json:"messages_truncated"`
 	Error             *ModuleError       `json:"error"`
 	Problems          []string           `json:"problems"`
+	Unfinished        bool               `json:"unfinished"` // as in helperModuleReport
 }
 
 // ModuleTest runs the tests of modules (ADR 0014): on a throwaway dataset
@@ -179,35 +184,52 @@ func (s WorkspaceService) testThrowaway(ctx context.Context, je jobEnvironment, 
 		return err
 	}
 	// Before the creation, so that a changed configuration costs nothing.
-	_, job, err := s.jobFor(je, "test", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
-		Mode: "install", Tags: req.Tags})
+	desired, err := s.desiredFor(je)
 	if err != nil {
 		return err
 	}
 	if err := s.createThrowaway(ctx, b, pg, odoo, db, req.Demo, t); err != nil {
 		return err
 	}
-	result.Database, result.Throwaway, result.Ran = db, true, true
+	result.Database, result.Throwaway = db, true
 
-	run := t.start("", StepJob, testSubject(modules))
-	reported := false
-	out, runErr := runJob(ctx, je.stores.containers, job, run)
+	finished := false
+	var job envspec.Container
+	// The creation installs base, and on 19.0 and 20.0 every module
+	// installed automatically with it.
+	installed, runErr := b.installedModules(ctx, pg, db, modules)
 	if runErr == nil {
-		reported, runErr = applyTestReport(result, out, req.Tags)
+		job, runErr = je.jobFor(desired, "test", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
+			Update: installed, Tags: req.Tags})
 	}
-	run.finish(ctx, runErr)
+	if runErr == nil {
+		result.Ran = true
+		run := t.start("", StepJob, testSubject(modules))
+		var out jobOutput
+		if out, runErr = runJob(ctx, je.stores.containers, job, run); runErr == nil {
+			finished, runErr = applyTestReport(result, out, req.Tags)
+		}
+		run.finish(ctx, runErr)
+	}
 
 	var endErr error
-	if req.Keep && ctx.Err() == nil {
-		if endErr = s.keepTested(ctx, je, db, reported); endErr == nil {
+	keep := req.Keep && result.Ran
+	if keep && ctx.Err() == nil {
+		if endErr = s.keepTested(ctx, je, db, finished); endErr == nil {
 			result.Kept, result.URL = true, odooURL(odoo)
+			if !finished {
+				result.Modules = b.readBackTested(ctx, pg, db, modules)
+			}
 		}
 	}
-	if ctx.Err() != nil || !req.Keep { // an interrupted dataset is of no use
+	if ctx.Err() != nil || !keep { // an interrupted dataset is of no use
 		endErr = b.dropThrowaway(ctx, pg, odoo, db, t)
 	}
 	if ctx.Err() != nil {
 		runErr = ctx.Err()
+	}
+	if runErr != nil && endErr != nil && !result.Ran { // the result is not printed
+		return fmt.Errorf("%w; %w", runErr, endErr)
 	}
 	if runErr != nil && endErr != nil {
 		problem := endErr.Error()
@@ -222,11 +244,39 @@ func (s WorkspaceService) testThrowaway(ctx context.Context, je jobEnvironment, 
 	return endErr
 }
 
-// keepTested publishes the dataset of a run. Without a report, transient
-// states may be left, and the server would resume the installation.
-func (s WorkspaceService) keepTested(ctx context.Context, je jobEnvironment, db string, reported bool) error {
+// installedModules are those of modules installed in db.
+func (b boundEnvironment) installedModules(ctx context.Context, pg runtime.ContainerInfo, db string, modules []string) ([]string, error) {
+	states, err := b.moduleStates(ctx, pg, db, modules)
+	installed := []string{}
+	for _, m := range modules {
+		if slices.ContainsFunc(states, func(st moduleState) bool { return st.Name == m && st.State == "installed" }) {
+			installed = append(installed, m)
+		}
+	}
+	return installed, err
+}
+
+// readBackTested reports the requested modules as the database has them,
+// after a run that did not finish; none when it cannot be read.
+func (b boundEnvironment) readBackTested(ctx context.Context, pg runtime.ContainerInfo, db string, modules []string) []ModuleTestReport {
+	reports := []ModuleTestReport{}
+	states, err := b.moduleStates(ctx, pg, db, modules)
+	if err != nil {
+		return reports
+	}
+	for _, st := range states {
+		if slices.Contains(modules, st.Name) {
+			reports = append(reports, ModuleTestReport{Name: st.Name, Requested: true, State: st.State, Version: st.Version})
+		}
+	}
+	return reports
+}
+
+// keepTested publishes the dataset of a run. One that did not finish may
+// have left transient states, and the server would resume the installation.
+func (s WorkspaceService) keepTested(ctx context.Context, je jobEnvironment, db string, finished bool) error {
 	var err error
-	if !reported {
+	if !finished {
 		_, err = je.b.runSQL(ctx, je.pg, db, resetModuleStatesScript, nil)
 	}
 	if err == nil {
@@ -264,8 +314,12 @@ func (s WorkspaceService) testExisting(ctx context.Context, je jobEnvironment, m
 	if len(missing) > 0 {
 		return notInstalledError(missing, db)
 	}
-	desired, job, err := s.jobFor(je, "test", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
-		Mode: "update", Tags: req.Tags})
+	desired, err := s.desiredFor(je)
+	if err != nil {
+		return err
+	}
+	job, err := je.jobFor(desired, "test", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
+		Update: modules, Tags: req.Tags})
 	if err != nil {
 		return err
 	}
@@ -279,19 +333,13 @@ func (s WorkspaceService) testExisting(ctx context.Context, je jobEnvironment, m
 	if run.ReadBack {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
 		defer cancel()
-		if after, err := b.moduleStates(rctx, pg, db, modules); err == nil {
-			for _, st := range after {
-				if slices.Contains(modules, st.Name) {
-					result.Modules = append(result.Modules, ModuleTestReport{Name: st.Name, Requested: true, State: st.State, Version: st.Version})
-				}
-			}
-		}
+		result.Modules = b.readBackTested(rctx, pg, db, modules)
 	}
 	return run.Err
 }
 
 // applyTestReport fills result from the helper's output and returns
-// whether the helper reported, and the error the run ends with: a module
+// whether the helper finished, and the error the run ends with: a module
 // that did not load comes before the failures it caused.
 func applyTestReport(result *ModuleTestResult, out jobOutput, tags string) (bool, error) {
 	var report helperTestReport
@@ -305,27 +353,66 @@ func applyTestReport(result *ModuleTestResult, out jobOutput, tags string) (bool
 	result.Skips = append(result.Skips, report.Skips...)
 	result.Messages = append(result.Messages, report.Messages...)
 	result.Problems = append(result.Problems, report.Problems...)
+	if report.Error == nil && len(report.Problems) == 0 {
+		result.Warnings = append(result.Warnings, untestedWarnings(report, tags)...)
+	}
 	switch {
 	case report.Error != nil:
-		return true, fmt.Errorf("%w: module test failed: %s: %s", ErrModule, report.Error.Type, report.Error.Message)
+		return !report.Unfinished, fmt.Errorf("%w: module test failed: %s: %s", ErrModule, report.Error.Type, report.Error.Message)
 	case len(report.Problems) > 0:
-		return true, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
+		return !report.Unfinished, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
 	case len(report.Failures) > 0:
-		return true, fmt.Errorf("%w: %s", ErrTests, describeFailures(report.Totals))
+		return !report.Unfinished, fmt.Errorf("%w: %s", ErrTests, describeFailures(report.Totals))
 	case !report.OK:
-		return true, fmt.Errorf("%w: module test failed (exit %d)", ErrModule, out.ExitCode)
+		return !report.Unfinished, fmt.Errorf("%w: module test failed (exit %d)", ErrModule, out.ExitCode)
 	case tags != "" && report.Totals.none():
 		result.OK = false
-		return true, fmt.Errorf("%w: no test matched %s", ErrTests, tags)
+		return !report.Unfinished, fmt.Errorf("%w: no test matched %s", ErrTests, tags)
 	}
+	return !report.Unfinished, nil
+}
+
+// untestedWarnings names the modules expected to be tested of which no test
+// ran: the requested ones, or those tags names.
+func untestedWarnings(report helperTestReport, tags string) []string {
+	var warnings []string
 	if tags == "" {
 		for _, m := range report.Modules {
 			if m.Requested && m.none() {
-				result.Warnings = append(result.Warnings, "no test ran for module "+m.Name)
+				warnings = append(warnings, "no test ran for module "+m.Name)
 			}
 		}
+		return warnings
 	}
-	return true, nil
+	for _, name := range taggedModules(tags) {
+		i := slices.IndexFunc(report.Modules, func(m ModuleTestReport) bool { return m.Name == name })
+		if i < 0 {
+			warnings = append(warnings, fmt.Sprintf(
+				"no test ran for module %s, which --tags names: a run tests only the modules it installs or updates", name))
+		} else if report.Modules[i].none() && !report.Totals.none() { // else "no test matched" says it
+			warnings = append(warnings, "no test ran for module "+name)
+		}
+	}
+	return warnings
+}
+
+// taggedModuleRe matches a spec of --test-tags that selects a module:
+// [+][tag]/module…, but not a file path.
+var taggedModuleRe = regexp.MustCompile(`(?:^|,)\s*\+?\w*/(\w+)(/?)`)
+
+// tagParamsRe matches the parameters of a spec, which may hold commas.
+var tagParamsRe = regexp.MustCompile(`\[[^\]]*\]`)
+
+// taggedModules are the modules tags selects, without repeats.
+func taggedModules(tags string) []string {
+	var names []string
+	tags = tagParamsRe.ReplaceAllString(tags, "")
+	for _, m := range taggedModuleRe.FindAllStringSubmatch(tags, -1) {
+		if m[2] == "" && !slices.Contains(names, m[1]) {
+			names = append(names, m[1])
+		}
+	}
+	return names
 }
 
 // describeFailures words the totals of a red run: "2 failed, 1 error of 43

@@ -657,11 +657,16 @@ class TestFilter(unittest.TestCase):
 
 class TestArguments(unittest.TestCase):
     def test_modes(self):
-        request = {"database": "db", "modules": ["a", "b"], "mode": "install", "tags": ""}
+        request = {"database": "db", "modules": ["a", "b"], "update": [], "tags": ""}
         self.assertEqual(helper.test_arguments("/c", request),
                          ["-c", "/c", "-d", "db", "-i", "a,b", "--test-tags", "/a,/b", "--stop-after-init", "--workers", "0"])
-        request.update(mode="update", tags="-slow")
+        request.update(update=["a", "b"], tags="-slow")
         self.assertEqual(helper.test_arguments("/c", request)[4:8], ["-u", "a,b", "--test-tags", "-slow"])
+
+    def test_an_installed_module_is_updated(self):
+        # 19.0 and 20.0 ignore -i, and the tests, of an installed module.
+        request = {"database": "db", "modules": ["web", "crm", "base"], "update": ["web", "base"], "tags": ""}
+        self.assertEqual(helper.test_arguments("/c", request)[4:8], ["-i", "crm", "-u", "web,base"])
 
 
 class TestName(unittest.TestCase):
@@ -744,6 +749,15 @@ class RecorderTest(unittest.TestCase):
         run_test(r, "test_a")
         self.assertEqual((r.counts()["run"], r.counts()["passed"]), (1, 1))
 
+    def test_a_test_run_in_both_phases_keeps_its_failure(self):
+        r = helper.TestRecorder()
+        r.phase = "at_install"
+        run_test(r, "test_a", outcome="failure")
+        r.phase = "post_install"
+        run_test(r, "test_a")
+        c = r.counts()
+        self.assertEqual((c["run"], c["failed"], c["passed"], len(r.failures)), (1, 1, 0, 1))
+
     def test_class_level_events(self):
         r = helper.TestRecorder()
         record_failure(r, "setUpClass (odoo.addons.sale.tests.test_x.TestX)", None, "error")
@@ -819,6 +833,57 @@ class BuildTestReport(unittest.TestCase):
         r = helper.TestRecorder()
         run_test(r, "test_a", outcome="failure")
         self.assertFalse(self.report(r, ["sale"], {"sale": ("installed", "1.0")})["ok"])
+
+
+class BoundedJSON(unittest.TestCase):
+    """The result of a job stays under the caller's limit, whatever is in it."""
+
+    def report(self, recorder, collector=None, error=None):
+        return helper.build_test_report(recorder, [], {}, error, collector or helper.MessageCollector())
+
+    def bounded(self, report, limit=helper.RESULT_LIMIT):
+        text = helper.bounded_json(report, limit)
+        self.assertLessEqual(len(text.encode("utf-8", "backslashreplace")), limit)
+        return json.loads(text)
+
+    def test_many_large_failures(self):
+        r = helper.TestRecorder()
+        for i in range(200):
+            t = method_id("test_%d" % i)
+            r.start(t)
+            record_failure(r, t, t, message="\U0001f600" * 5000, tb="\U0001f600" * 50000)
+        report = self.bounded(self.report(r))
+        self.assertGreater(len(report["failures"]), 50)
+        self.assertEqual(len(report["failures"]) + report["failures_truncated"], 200)
+        self.assertEqual(report["totals"]["failed"], 200)
+
+    def test_messages_go_before_failures(self):
+        r, collector = helper.TestRecorder(), helper.MessageCollector()
+        run_test(r, "test_a", outcome="failure")
+        for i in range(50):
+            collector.add("warning", "odoo.addons.sale", "%d " % i + "x" * 2000, "")
+        report = self.bounded(self.report(r, collector), 20000)
+        self.assertEqual(len(report["failures"]), 1)
+        self.assertEqual(len(report["messages"]) + report["messages_truncated"], 50)
+        self.assertGreater(len(report["messages"]), 0)
+
+    def test_long_names_reasons_messages_and_errors(self):
+        r, collector = helper.TestRecorder(), helper.MessageCollector()
+        t = method_id("test_a")
+        r.start(t)
+        record_failure(r, t + " (doc='" + "x" * 9000000 + "')", t)
+        r.skipped(method_id("test_b"), "y" * 9000000)
+        collector.add("error", "odoo.addons.sale", "z" * 9000000, "t" * 9000000)
+        report = self.bounded(self.report(r, collector, {"type": "E", "message": "m" * 9000000, "traceback": "t" * 9000000}))
+        self.assertEqual((len(report["failures"]), len(report["skips"]), len(report["messages"])), (1, 1, 1))
+        self.assertTrue(report["failures"][0]["test"].startswith("TestX.test_a (doc="))
+
+    def test_undecodable_text(self):
+        r = helper.TestRecorder()
+        t = method_id("test_a")
+        r.start(t)
+        record_failure(r, t, t, message="caf\u00e9 \udce9")
+        self.bounded(self.report(r))
 
 
 class FakeCase:
@@ -984,6 +1049,11 @@ class TestLogHandlers(unittest.TestCase):
         self.logger.error("logged by a test")
         self.assertEqual([m["message"] for m in self.collector.messages()], ["from a request", "logged by a test"])
 
+    def test_a_malformed_call_does_not_raise(self):
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.logger.warning("x %s %s", 1)
+        self.assertEqual(self.collector.messages(), [])
+
     def test_the_initialization_error_is_kept_apart(self):
         try:
             raise ValueError("bad data")
@@ -1022,7 +1092,7 @@ class TestMain(unittest.TestCase):
     def test_exit_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
             req = os.path.join(d, "request.json")
-            write(req, json.dumps({"protocol": 1, "database": "demo", "modules": ["a"], "mode": "install", "tags": ""}))
+            write(req, json.dumps({"protocol": 1, "database": "demo", "modules": ["a"], "update": [], "tags": ""}))
             p = subprocess.run([sys.executable, "-I", "-c", TEST_MAIN, os.path.dirname(os.path.abspath(helper.__file__)), req],
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 1, p.stderr)
@@ -1030,6 +1100,8 @@ class TestMain(unittest.TestCase):
         report = json.loads(p.stdout)
         self.assertEqual((report["ok"], report["error"]["type"], report["totals"]["run"], report["modules"], report["skips"]),
                          (False, "SystemExit", 0, [], []))
+        # Odoo resets the module states on Exception only: the caller must.
+        self.assertTrue(report["unfinished"])
         self.assertIn("noise", p.stderr)
 
 
@@ -1054,7 +1126,7 @@ class RunTests(unittest.TestCase):
         with mock.patch.object(helper, "_import_odoo", return_value=odoo), \
                 mock.patch.object(helper, "_import_odoo_tests", return_value=(result_class, loader, server)), \
                 mock.patch.object(helper, "_module_states", return_value=states):
-            report = helper.run_tests("/c", {"database": "db", "modules": ["sale"], "mode": "install", "tags": ""})
+            report = helper.run_tests("/c", {"database": "db", "modules": ["sale"], "update": [], "tags": ""})
         return report, config, parsed
 
     def test_green(self):
@@ -1074,6 +1146,11 @@ class RunTests(unittest.TestCase):
         report, _, _ = self.run_tests(lambda *a: -1, {"sale": ("installed", "1.0")})
         self.assertFalse(report["ok"])
         self.assertEqual(report["error"]["message"], "Odoo could not initialize the database")
+
+    def test_a_failure_only_odoo_saw(self):
+        report, _, _ = self.run_tests(lambda *a: 1, {"sale": ("installed", "1.0")})
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["problems"], ["Odoo reports a failed test that odooboat did not observe; see its log"])
 
     def test_missing_hook_runs_nothing(self):
         cls = fake_result_class()

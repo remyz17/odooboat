@@ -215,9 +215,9 @@ func (s WorkspaceService) openJobEnvironment(ctx context.Context, env LockedEnvi
 	return je, je.b.requireHelperCommand(ctx, je.odoo, command)
 }
 
-// jobFor derives the job that runs command on request. The job runs what
-// the running server runs, or nothing (ADR 0013 A2.2).
-func (s WorkspaceService) jobFor(je jobEnvironment, command string, request any) (envspec.Desired, envspec.Container, error) {
+// desiredFor derives what the environment's containers should be. A job
+// runs what the running server runs, or nothing (ADR 0013 A2.2).
+func (s WorkspaceService) desiredFor(je jobEnvironment) (envspec.Desired, error) {
 	env, cfg := je.env, je.env.Config
 	desired, err := envspec.New(envspec.Inputs{
 		Config: cfg,
@@ -227,19 +227,23 @@ func (s WorkspaceService) jobFor(je jobEnvironment, command string, request any)
 		MasterPassword: je.in.masterPassword, Configured: je.in.configured,
 	})
 	if err != nil {
-		return envspec.Desired{}, envspec.Container{}, err
+		return envspec.Desired{}, err
 	}
 	if claim := runtime.DecodeOwnership(runtime.ResourceContainer, je.odoo.Labels); claim.Ownership.Spec != desired.Odoo.Hash {
-		return envspec.Desired{}, envspec.Container{}, WithHint(fmt.Errorf(
+		return envspec.Desired{}, WithHint(fmt.Errorf(
 			"%w: the odoo container of environment %q does not run the current configuration", ErrConflict, env.Name),
 			"run odooboat up to apply the configuration, then retry")
 	}
+	return desired, nil
+}
+
+// jobFor derives from desired the job that runs command on request.
+func (je jobEnvironment) jobFor(desired envspec.Desired, command string, request any) (envspec.Container, error) {
 	content, err := json.Marshal(request)
 	if err != nil {
-		return envspec.Desired{}, envspec.Container{}, err
+		return envspec.Container{}, err
 	}
-	job, err := desired.Job(command, env.OperationID, content)
-	return desired, job, err
+	return desired.Job(command, je.env.OperationID, content)
 }
 
 // restartTimeout bounds starting odoo again after an interruption.
@@ -248,7 +252,7 @@ var restartTimeout = func() time.Duration { return odooReadyTimeout + 30*time.Se
 // stoppedRun is what a job that ran with odoo stopped gave.
 type stoppedRun struct {
 	// Ran is set once the job ran, or may have. ReadBack is set when it
-	// gave no result: only the database says what it did.
+	// did not finish: only the database says what it did.
 	Ran, ReadBack bool
 	URL           string
 	Problems      []string
@@ -259,7 +263,7 @@ type stoppedRun struct {
 
 // runStopped runs job on database db with odoo stopped, then starts odoo
 // again and waits for it, whatever happened. report reads the job's output
-// and returns whether the helper reported, and the error of the run.
+// and returns whether the helper finished, and the error of the run.
 func (je jobEnvironment) runStopped(ctx context.Context, desired envspec.Desired, job envspec.Container, db string,
 	subject Subject, t *tracker, report func(jobOutput) (bool, error)) stoppedRun {
 	var result stoppedRun
@@ -270,13 +274,13 @@ func (je jobEnvironment) runStopped(ctx context.Context, desired envspec.Desired
 	stop.finish(ctx, stopErr)
 
 	var jobErr error
-	reported := false
+	finished := false
 	if stopErr == nil {
 		run := t.start("", StepJob, subject)
 		var out jobOutput
 		if out, jobErr = runJob(ctx, containers, job, run); jobErr == nil {
 			result.Ran = true
-			reported, jobErr = report(out)
+			finished, jobErr = report(out)
 		}
 		run.finish(ctx, jobErr)
 	}
@@ -286,11 +290,11 @@ func (je jobEnvironment) runStopped(ctx context.Context, desired envspec.Desired
 	interrupted := ctx.Err() != nil
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
 	defer cancel()
-	// A helper that reported caught its own failure and Odoo reset the
-	// states; one that died, was stopped, or could not be followed may
-	// have left them transient, and the start would resume its work
-	// (A1.1).
-	if stopErr == nil && !reported {
+	// A helper that finished caught its own failure and Odoo reset the
+	// states; one that died, was stopped, ended on a sys.exit(), or could
+	// not be followed may have left them transient, and the start would
+	// resume its work (A1.1).
+	if stopErr == nil && !finished {
 		result.Ran, result.ReadBack = true, true
 		if _, err := je.b.runSQL(rctx, je.pg, db, resetModuleStatesScript, nil); err != nil {
 			result.Problems = append(result.Problems, "resetting transient module states: "+err.Error())

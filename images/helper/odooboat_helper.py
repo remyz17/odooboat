@@ -638,11 +638,42 @@ def _error(exc):
             "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip("\n")}
 
 
+# The caller refuses a result over 8 MiB.
+RESULT_LIMIT = 7 << 20
+# What an error or a log message keeps of each of its texts.
+TEXT_LIMIT = 100000
+
+
+def bounded_json(report, limit):
+    """report as JSON of at most limit bytes. Texts are cut, then the last
+    messages, then the last failures, are dropped and counted."""
+    report = dict(report)
+    report["messages"] = [_cut(m) for m in report["messages"]]
+    if report.get("error"):
+        report["error"] = _cut(report["error"])
+    text = json.dumps(report, sort_keys=True, ensure_ascii=False)
+    for key in ("messages", "failures"):
+        while report.get(key) and len(text.encode("utf-8", "backslashreplace")) > limit:
+            dropped = (len(report[key]) + 7) // 8
+            report[key] = report[key][:-dropped]
+            report[key + "_truncated"] += dropped
+            text = json.dumps(report, sort_keys=True, ensure_ascii=False)
+    return text
+
+
+def _cut(entry):
+    return dict(entry, message=shorten(entry["message"], TEXT_LIMIT, "head"),
+                traceback=shorten(entry["traceback"], TEXT_LIMIT, "tail"))
+
+
 def _report_main(run, config_path, request_path, empty):
     """Writes what run(config_path, request) reports, with fd 1 pointed at
     fd 2, so that a print from Odoo or module code cannot corrupt the result
-    written on the saved stdout. empty is the report run did not make."""
-    out = os.fdopen(os.dup(1), "w")
+    written on the saved stdout. empty is the report run did not make; it is
+    marked unfinished, because Odoo then may not have reset the states of
+    the modules: it does so on an Exception, not on sys.exit()."""
+    # A lone surrogate becomes \\udcxx, which is its JSON escape.
+    out = os.fdopen(os.dup(1), "w", encoding="utf-8", errors="backslashreplace")
     sys.stdout.flush()
     os.dup2(2, 1)
     sys.stdout = sys.stderr
@@ -651,9 +682,8 @@ def _report_main(run, config_path, request_path, empty):
             request = json.load(handle)
         report = run(config_path, request)
     except (Exception, SystemExit) as exc:  # every failure is reported, never raised
-        report = dict(empty, ok=False, error=_error(exc))
-    json.dump(report, out, sort_keys=True)
-    out.write("\n")
+        report = dict(empty, ok=False, unfinished=True, error=_error(exc))
+    out.write(bounded_json(report, RESULT_LIMIT) + "\n")
     out.flush()
     return 0 if report["ok"] else 1
 
@@ -666,6 +696,7 @@ def module_main(config_path, request_path):
 # What a failure keeps of its message and traceback: one test comparing two
 # large documents must not cost the whole result (ADR 0014 A2).
 FAILURE_LIMIT = 200
+FAILURE_NAME_LIMIT = 500  # a subtest's name holds its parameters; also for skip reasons
 FAILURE_MESSAGE_LIMIT = 2000
 FAILURE_TRACEBACK_LIMIT = 16000
 
@@ -685,9 +716,13 @@ def test_filter(modules, tags):
 
 
 def test_arguments(config_path, request):
-    """The command line odoo-bin would get. Tests need the threaded server."""
-    return ["-c", config_path, "-d", request["database"],
-            "-u" if request["mode"] == "update" else "-i", ",".join(request["modules"]),
+    """The command line odoo-bin would get. Tests need the threaded server.
+    request["update"] are the modules already installed: 19.0 and 20.0 do
+    nothing for them with -i, and -i base loads demo data before 19.0."""
+    update = request["update"]
+    install = [name for name in request["modules"] if name not in update]
+    actions = (["-i", ",".join(install)] if install else []) + (["-u", ",".join(update)] if update else [])
+    return ["-c", config_path, "-d", request["database"]] + actions + [
             "--test-tags", test_filter(request["modules"], request["tags"]),
             "--stop-after-init", "--workers", "0"]
 
@@ -738,9 +773,10 @@ class TestRecorder:
         self._class_events = []  # (module, count key)
 
     def start(self, test_id):
-        previous = self._methods.get(test_id)
-        self._methods[test_id] = {"outcomes": set(), "started": time.monotonic(),
-                                  "duration": previous["duration"] if previous else 0.0}
+        # A test starts again on a retry, whose first failure is not
+        # recorded, or when it runs in both phases: the worst outcome counts.
+        method = self._methods.setdefault(test_id, {"outcomes": set(), "duration": 0.0})
+        method["started"] = time.monotonic()
 
     def stop(self, test_id):
         method = self._methods[test_id]
@@ -751,7 +787,8 @@ class TestRecorder:
 
     def skipped(self, test_id, reason):
         module, name = test_name(test_id)
-        self.skips.setdefault(str(reason), []).append(name)
+        self.skips.setdefault(shorten(str(reason), FAILURE_NAME_LIMIT, "head"), []).append(
+            shorten(name, FAILURE_NAME_LIMIT, "head"))
         self._add(test_id, module, "skipped")
 
     def failed(self, test_id, method_id, kind, file, line, message, traceback_text):
@@ -760,7 +797,7 @@ class TestRecorder:
         if len(self.failures) >= self.limit:
             self.failures_truncated += 1
             return
-        self.failures.append({"test": name, "module": module, "phase": self.phase, "kind": kind, "file": file, "line": line,
+        self.failures.append({"test": shorten(name, FAILURE_NAME_LIMIT, "head"), "module": module, "phase": self.phase, "kind": kind, "file": file, "line": line,
                               "message": shorten(message, FAILURE_MESSAGE_LIMIT, "head"),
                               "traceback": shorten(traceback_text, FAILURE_TRACEBACK_LIMIT, "tail")})
 
@@ -806,11 +843,16 @@ class TestCaptureHandler(CaptureHandler):
     def emit(self, record):
         if getattr(self.recorder.reporting, "active", False):
             return
+        try:
+            message = record.getMessage()
+        except Exception:  # a malformed call must not raise in the code under test
+            self.handleError(record)
+            return
         if (record.name == "odoo.service.server" and record.levelno == logging.CRITICAL
                 and record.exc_info and record.exc_info[1] is not None):
             self.error = _error(record.exc_info[1])
             return
-        if not is_test_summary(record.name, record.getMessage()):
+        if not is_test_summary(record.name, message):
             CaptureHandler.emit(self, record)
 
 
@@ -941,12 +983,14 @@ def run_tests(config_path, request):
     error = handler.error
     if error is None and code not in (0, None) and code < 0:
         error = {"type": "RuntimeError", "message": "Odoo could not initialize the database", "traceback": ""}
+    if error is None and code and not recorder.failures:
+        problems = ["Odoo reports a failed test that odooboat did not observe; see its log"]
     try:
         with odoo.sql_db.db_connect(database).cursor() as cr:
             states = _module_states(cr)
     finally:
         odoo.sql_db.close_all()
-    return build_test_report(recorder, modules, states, error, collector)
+    return build_test_report(recorder, modules, states, error, collector, problems)
 
 
 def test_main(config_path, request_path):
