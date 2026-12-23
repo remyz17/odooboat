@@ -755,7 +755,7 @@ func readinessProbe(role runtime.Role) []string {
 	if role == runtime.RolePostgres {
 		// TCP, not the socket: during initialization the image runs a
 		// temporary server listening on its socket only.
-		return []string{"pg_isready", "-q", "-h", "127.0.0.1", "-p", strconv.Itoa(envspec.PostgresPort), "-U", envspec.PostgresUser}
+		return []string{"pg_isready", "-q", "-h", "127.0.0.1", "-p", strconv.Itoa(envspec.PostgresPort), "-U", envspec.SuperUser}
 	}
 	return []string{"python", "-I", envspec.HelperPath, "ready", "--url",
 		"http://127.0.0.1:" + strconv.Itoa(envspec.HTTPPort) + "/web/health"}

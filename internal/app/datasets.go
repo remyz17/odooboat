@@ -90,11 +90,35 @@ func seriesOf(latestVersion string) string {
 	return parts[0] + "." + parts[1]
 }
 
-// runSQL runs script with psql on database db of the PostgreSQL container.
+// roleFor is the role of odooboat's sessions on database db. No superuser
+// session opens in a database that holds a dataset's content, whose code
+// would run with its rights (ADR 0015 §1).
+func roleFor(db string) string {
+	if db == maintenanceDatabase {
+		return envspec.SuperUser
+	}
+	return envspec.PostgresUser
+}
+
+// runSQL runs script on database db, as the role that may open it.
+func (b boundEnvironment) runSQL(ctx context.Context, pg runtime.ContainerInfo, db, script string, vars map[string]string) (string, error) {
+	return b.runSQLAs(ctx, pg, roleFor(db), db, script, vars)
+}
+
+// noSuperUser is what a cluster made by an earlier build answers.
+var noSuperUser = fmt.Sprintf("role %q does not exist", envspec.SuperUser)
+
+// unconverted is the error of a cluster made when Odoo was its superuser.
+func (b boundEnvironment) unconverted() error {
+	return WithHint(fmt.Errorf("%w: the PostgreSQL cluster of environment %q was made by an earlier odooboat, where Odoo is its superuser",
+		ErrIncompatibleData, b.cfg.EnvironmentName), "use the odooboat build that made it, or convert the cluster (ADR 0015 §6)")
+}
+
+// runSQLAs runs script with psql on database db of the PostgreSQL container.
 // Names reach SQL only through vars, as psql variables: psql interpolates
 // them in a script read from stdin, never in -c.
-func (b boundEnvironment) runSQL(ctx context.Context, pg runtime.ContainerInfo, db, script string, vars map[string]string) (string, error) {
-	cmd := []string{"psql", "-U", envspec.PostgresUser, "-d", db, "-AtXq", "-v", "ON_ERROR_STOP=1"}
+func (b boundEnvironment) runSQLAs(ctx context.Context, pg runtime.ContainerInfo, role, db, script string, vars map[string]string) (string, error) {
+	cmd := []string{"psql", "-U", role, "-d", db, "-AtXq", "-v", "ON_ERROR_STOP=1"}
 	keys := make([]string, 0, len(vars))
 	for k := range vars {
 		keys = append(keys, k)
@@ -111,6 +135,9 @@ func (b boundEnvironment) runSQL(ctx context.Context, pg runtime.ContainerInfo, 
 		return "", err
 	}
 	if result.ExitCode != 0 {
+		if role == envspec.SuperUser && strings.Contains(errOut.String(), noSuperUser) {
+			return "", b.unconverted()
+		}
 		return "", fmt.Errorf("%w: psql on %q exited %d: %s", ErrDatabase, db, result.ExitCode, strings.TrimSpace(errOut.String()))
 	}
 	return out.String(), nil

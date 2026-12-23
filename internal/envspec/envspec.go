@@ -44,10 +44,14 @@ const (
 	// HostAddress is where the Odoo port is published.
 	HostAddress  = "127.0.0.1"
 	PostgresPort = 5432
-	// PostgresUser and PostgresPassword are fixed: the server port is not
-	// published and the network is private (ADR 0009 §2).
+	// PostgresUser is the role of Odoo, and of odooboat inside a dataset: it
+	// is not a superuser (ADR 0015 §2). Its password is fixed: the server
+	// port is not published and the network is private (ADR 0009 §2).
 	PostgresUser     = "odoo"
 	PostgresPassword = "odoo"
+	// SuperUser is the cluster's superuser. up removes its password, which
+	// the image demands, so it connects over the local socket only.
+	SuperUser = "postgres"
 	// StagingRole owns a cloned or restored database until it is ready, so
 	// Odoo's list_dbs, and with it the cron workers, ignore it (ADR 0012 A1.1).
 	StagingRole = "odooboat_staging"
@@ -170,7 +174,7 @@ func New(in Inputs) (Desired, error) {
 	d.Postgres = Container{Role: runtime.RolePostgres, Spec: runtime.ContainerSpec{
 		Name: postgresName, Image: in.Images.Postgres, Network: d.Network.Name,
 		Env: []string{
-			"POSTGRES_USER=" + PostgresUser, "POSTGRES_PASSWORD=" + PostgresPassword, "POSTGRES_DB=postgres",
+			"POSTGRES_USER=" + SuperUser, "POSTGRES_PASSWORD=" + PostgresPassword, "POSTGRES_DB=postgres",
 		},
 		Mounts: []runtime.Mount{{Kind: runtime.MountVolume, Source: postgresData, Target: PostgresData}},
 	}}

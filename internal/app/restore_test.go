@@ -323,8 +323,8 @@ func TestRestorePreparesUnaccent(t *testing.T) {
 				switch {
 				case strings.Contains(c.script, "ALTER FUNCTION public.unaccent(text) IMMUTABLE"):
 					prepared = i
-					if !strings.HasPrefix(c.db, "ob-restore-") {
-						t.Errorf("prepared in %q", c.db)
+					if !strings.HasPrefix(c.db, "ob-restore-") || c.role != envspec.SuperUser {
+						t.Errorf("prepared in %q as %q", c.db, c.role)
 					}
 				case c.script == "pg_restore" || strings.HasPrefix(c.script, "\\restrict "):
 					loaded = i

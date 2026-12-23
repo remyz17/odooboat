@@ -781,3 +781,11 @@ func TestPartialErrorExposesCompletedResources(t *testing.T) {
 		t.Errorf("text = %q, want %q", err.Error(), want)
 	}
 }
+
+// Another user would put "role does not exist" in the server's log.
+func TestReadinessProbeUser(t *testing.T) {
+	probe := readinessProbe(runtime.RolePostgres)
+	if i := slices.Index(probe, "-U"); i < 0 || probe[i+1] != "postgres" {
+		t.Fatalf("probe = %q", probe)
+	}
+}

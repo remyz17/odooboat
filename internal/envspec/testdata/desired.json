@@ -84,11 +84,11 @@
       "odooboat.role": "postgres",
       "odooboat.schema": "1",
       "odooboat.scope": "environment",
-      "odooboat.spec": "sha256:7e95334076a612af01b9788ef697db26dc9c7c29d7b8d32c4cfd1bdbd44e8656",
+      "odooboat.spec": "sha256:31016772a13e26493ea5040e5e15404e777d1a00205aa97d6b78e6b158c44dd9",
       "odooboat.workspace": "11111111-1111-4111-8111-111111111111"
     },
     "Env": [
-      "POSTGRES_USER=odoo",
+      "POSTGRES_USER=postgres",
       "POSTGRES_PASSWORD=odoo",
       "POSTGRES_DB=postgres"
     ],
@@ -104,7 +104,7 @@
     ],
     "Ports": null
   },
-  "postgresHash": "sha256:7e95334076a612af01b9788ef697db26dc9c7c29d7b8d32c4cfd1bdbd44e8656",
+  "postgresHash": "sha256:31016772a13e26493ea5040e5e15404e777d1a00205aa97d6b78e6b158c44dd9",
   "volumes": [
     {
       "Name": "ob-acme-default-postgres-data-3f9a2c1e",

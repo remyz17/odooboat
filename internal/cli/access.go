@@ -238,7 +238,8 @@ func newPsqlCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 		Short: "Open psql on a database of the running environment",
 		Long: "Open psql in the running PostgreSQL container. Without -d, database.name is\n" +
 			"used, else the only database, or postgres when there is none. A script stops at its first error\n" +
-			"(ON_ERROR_STOP=1) and exits non-zero. Arguments after -- go to psql.",
+			"(ON_ERROR_STOP=1) and exits non-zero. Arguments after -- go to psql.\n" +
+			"The session is Odoo's own role, which is not a superuser; -- -U postgres gives the superuser.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := rejectOutput(cmd, global); err != nil {
 				return err
