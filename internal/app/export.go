@@ -49,8 +49,8 @@ type manifestReport struct {
 // changes nothing, so it takes no lock and does not quiesce: pg_dump's
 // snapshot, then the filestore, as Odoo's own backup does. FILE appears
 // only once complete.
-func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabaseRequest) (ExportDatabaseResult, error) {
-	result := ExportDatabaseResult{Name: req.Name, File: req.File}
+func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabaseRequest) (result ExportDatabaseResult, err error) {
+	result = ExportDatabaseResult{Name: req.Name, File: req.File}
 	// An existing FILE that is a symlink has its target replaced, not the
 	// link: the rename below would not follow it.
 	target := req.File
@@ -109,6 +109,9 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 	}
 	result.Series = b.cfg.OdooVersion
 
+	run := newTracker(req.Reporter).start("", StepExport, Subject{Kind: ResourceDatabase, Name: req.Name})
+	defer func() { run.finish(ctx, err) }()
+
 	// The manifest runs Odoo's code: a broken helper fails before the dump.
 	manifest, err := b.readManifest(ctx, odoo, req.Name)
 	if err != nil {
@@ -131,22 +134,32 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 	if err != nil {
 		return result, err
 	}
-	stderr := &lastLines{max: 50}
-	exit, err := b.runRemote(ctx, pg, runtime.ExecRequest{
-		Cmd: []string{"pg_dump", "-U", envspec.PostgresUser, "--no-owner", "-d", connectTo(req.Name)}, User: postgresSystemUser,
-		Stdout: dump, Stderr: stderr})
+	err = run.phase(ctx, StepDump, ResourceDatabase, req.Name, func(m *meter) error {
+		stderr := &lastLines{max: 50}
+		exit, err := b.runRemote(ctx, pg, runtime.ExecRequest{
+			Cmd: []string{"pg_dump", "-U", envspec.PostgresUser, "--no-owner", "-d", connectTo(req.Name)}, User: postgresSystemUser,
+			Stdout: io.MultiWriter(dump, m), Stderr: stderr})
+		if err != nil {
+			return err
+		}
+		if exit != 0 {
+			return fmt.Errorf("%w: pg_dump exited %d: %s", ErrDatabase, exit, stderr.String())
+		}
+		return nil
+	})
 	if err != nil {
 		return result, err
-	}
-	if exit != 0 {
-		return result, fmt.Errorf("%w: pg_dump exited %d: %s", ErrDatabase, exit, stderr.String())
 	}
 	has, err := b.pathExists(ctx, odoo, filestorePath(req.Name))
 	if err != nil {
 		return result, err
 	}
 	if has {
-		if result.Files, err = b.streamFilestore(ctx, odoo, req.Name, z); err != nil {
+		err := run.phase(ctx, StepCopy, ResourceFilestore, req.Name, func(m *meter) (err error) {
+			result.Files, err = b.streamFilestore(ctx, odoo, req.Name, z, m)
+			return err
+		})
+		if err != nil {
 			return result, err
 		}
 	}
@@ -193,9 +206,9 @@ func (b boundEnvironment) readManifest(ctx context.Context, odoo runtime.Contain
 }
 
 // streamFilestore writes database name's filestore into z, from a tar
-// produced in the odoo container. An error of the zip side wins over the
+// produced in the odoo container, whose bytes m counts. An error of the zip side wins over the
 // exit code it causes.
-func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.ContainerInfo, name string, z *archive.OdooZipWriter) (int, error) {
+func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.ContainerInfo, name string, z *archive.OdooZipWriter, m *meter) (int, error) {
 	pr, pw := io.Pipe()
 	type outcome struct {
 		files int
@@ -214,7 +227,7 @@ func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.Cont
 	stderr := &lastLines{max: 50}
 	exit, err := b.runRemote(ctx, odoo, runtime.ExecRequest{
 		Cmd: []string{"tar", "--warning=no-file-changed", "--warning=no-file-removed", "--warning=no-file-shrank",
-			"-c", "-C", filestorePath(name), "."}, Stdout: pw, Stderr: stderr})
+			"-c", "-C", filestorePath(name), "."}, Stdout: io.MultiWriter(pw, m), Stderr: stderr})
 	pw.CloseWithError(err)
 	got := <-consumed
 	if err != nil {

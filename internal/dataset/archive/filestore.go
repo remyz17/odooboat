@@ -212,9 +212,11 @@ func wrapper(names []string) string {
 	return top + "/"
 }
 
-// names lists the cleaned names of a source, checking each; junk is left out.
-func names(format Format, src string, strip string) ([]string, error) {
+// names lists the cleaned names of a source, checking each, and adds up
+// the size of its files; junk is left out.
+func names(format Format, src string, strip string) ([]string, int64, error) {
 	var out []string
+	var size int64
 	err := walk(format, src, func(e entry) error {
 		if junk(e.name) {
 			return nil
@@ -222,6 +224,9 @@ func names(format Format, src string, strip string) ([]string, error) {
 		name, err := clean(e.name)
 		if err != nil {
 			return err
+		}
+		if !e.dir {
+			size += e.size
 		}
 		if e.dir && name != "" {
 			name += "/"
@@ -231,13 +236,13 @@ func names(format Format, src string, strip string) ([]string, error) {
 		}
 		return nil
 	})
-	return out, err
+	return out, size, err
 }
 
 // CheckFilestore walks a filestore source and returns its first unsafe
 // entry, without writing anything.
 func CheckFilestore(format Format, src string) error {
-	all, err := names(format, src, "")
+	all, _, err := names(format, src, "")
 	if err != nil {
 		return err
 	}
@@ -268,12 +273,14 @@ func CheckOdooZipFilestore(files []*zip.File) error {
 
 // WriteFilestoreTar writes a filestore source as a tar of regular files and
 // directories with relative names, a wrapping directory stripped. It
-// returns the number of files.
-func WriteFilestoreTar(dst io.Writer, format Format, src string) (int, error) {
-	all, err := names(format, src, "")
+// returns the number of files. expect receives the size of all files before
+// the first is copied, and content a copy of each file's bytes.
+func WriteFilestoreTar(dst io.Writer, format Format, src string, expect func(int64), content io.Writer) (int, error) {
+	all, size, err := names(format, src, "")
 	if err != nil {
 		return 0, err
 	}
+	expect(size)
 	strip := wrapper(all)
 	if err := checkLayout(all, strip); err != nil {
 		return 0, err
@@ -288,7 +295,7 @@ func WriteFilestoreTar(dst io.Writer, format Format, src string) (int, error) {
 		if err != nil {
 			return err
 		}
-		n, err := writeEntry(w, e, stripWrapper(name, strip))
+		n, err := writeEntry(w, content, e, stripWrapper(name, strip))
 		files += n
 		return err
 	})
@@ -299,11 +306,19 @@ func WriteFilestoreTar(dst io.Writer, format Format, src string) (int, error) {
 }
 
 // WriteOdooZipFilestoreTar writes an Odoo zip's filestore entries as a tar,
-// without the filestore/ prefix.
-func WriteOdooZipFilestoreTar(dst io.Writer, entries []*zip.File) (int, error) {
+// without the filestore/ prefix; expect and content are as for
+// WriteFilestoreTar.
+func WriteOdooZipFilestoreTar(dst io.Writer, entries []*zip.File, expect func(int64), content io.Writer) (int, error) {
 	if err := CheckOdooZipFilestore(entries); err != nil {
 		return 0, err
 	}
+	var size int64
+	for _, f := range entries {
+		if !junk(f.Name) {
+			size += int64(f.UncompressedSize64)
+		}
+	}
+	expect(size)
 	w := tar.NewWriter(dst)
 	files := 0
 	err := walkZip(entries, func(e entry) error {
@@ -314,7 +329,7 @@ func WriteOdooZipFilestoreTar(dst io.Writer, entries []*zip.File) (int, error) {
 		if err != nil {
 			return err
 		}
-		n, err := writeEntry(w, e, name)
+		n, err := writeEntry(w, content, e, name)
 		files += n
 		return err
 	})
@@ -337,8 +352,8 @@ func stripWrapper(name, strip string) string {
 }
 
 // writeEntry writes e under name; the root and the stripped wrapper itself
-// write nothing.
-func writeEntry(w *tar.Writer, e entry, name string) (int, error) {
+// write nothing. content receives a copy of the file's bytes.
+func writeEntry(w *tar.Writer, content io.Writer, e entry, name string) (int, error) {
 	if name == "" {
 		return 0, nil
 	}
@@ -353,7 +368,7 @@ func writeEntry(w *tar.Writer, e entry, name string) (int, error) {
 		return 0, err
 	}
 	defer r.Close()
-	if _, err := io.CopyN(w, r, e.size); err != nil {
+	if _, err := io.CopyN(io.MultiWriter(w, content), r, e.size); err != nil {
 		return 0, fmt.Errorf("copying %s: %w", name, err)
 	}
 	return 1, nil

@@ -206,7 +206,7 @@ func (s WorkspaceService) createDataset(ctx context.Context, b boundEnvironment,
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, publishScript,
 		map[string]string{"name": name, "owner": envspec.PostgresUser}); err != nil {
 		run.finish(ctx, err)
-		return "", b.cleanUpCreation(ctx, pg, odoo, name, err, t)
+		return "", b.cleanUpCreation(ctx, pg, odoo, name, err, t, "")
 	}
 	if err := b.writeRecord(ctx, odoo, name, datasetRecord{
 		Schema: 1, Origin: recordOrigin{Kind: "created", Time: time.Now().UTC()}, Odooboat: s.version, Series: series,
@@ -243,7 +243,7 @@ func (s WorkspaceService) prepareDataset(ctx context.Context, b boundEnvironment
 		return nil, "", err
 	}
 	if !parts.none() {
-		if _, err := b.dropDataset(ctx, pg, odoo, name, parts, t); err != nil {
+		if _, err := b.dropDataset(ctx, pg, odoo, name, parts, t, ""); err != nil {
 			return nil, "", err
 		}
 	}
@@ -256,7 +256,7 @@ func (s WorkspaceService) prepareDataset(ctx context.Context, b boundEnvironment
 	}
 	if err != nil {
 		run.finish(ctx, err)
-		err = b.cleanUpCreation(ctx, pg, odoo, name, err, t)
+		err = b.cleanUpCreation(ctx, pg, odoo, name, err, t, "")
 		if log != "" {
 			err = fmt.Errorf("%w\nlast lines of Odoo's log:\n%s", err, log)
 		}
@@ -329,10 +329,10 @@ func leftInPreparation(what, name string, cause error) error {
 
 // cleanUpCreation removes what a failed creation made: it holds no user
 // data (ADR 0012 §5), so nothing is asked.
-func (b boundEnvironment) cleanUpCreation(ctx context.Context, pg, odoo runtime.ContainerInfo, name string, cause error, t *tracker) error {
+func (b boundEnvironment) cleanUpCreation(ctx context.Context, pg, odoo runtime.ContainerInfo, name string, cause error, t *tracker, parent string) error {
 	parts, err := b.datasetParts(ctx, pg, odoo, name)
 	if err == nil {
-		_, err = b.dropDataset(ctx, pg, odoo, name, parts, t)
+		_, err = b.dropDataset(ctx, pg, odoo, name, parts, t, parent)
 	}
 	if err != nil {
 		return fmt.Errorf("%w; removing the partial database: %w", cause, err)

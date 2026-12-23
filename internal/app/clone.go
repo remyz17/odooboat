@@ -129,7 +129,7 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 		return "", false, err
 	}
 	if !parts.none() {
-		if _, err := b.dropDataset(ctx, pg, odoo, target, parts, t); err != nil {
+		if _, err := b.dropDataset(ctx, pg, odoo, target, parts, t, ""); err != nil {
 			return "", false, err
 		}
 	}
@@ -160,7 +160,7 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 		case ctx.Err() != nil:
 			cause = ctx.Err()
 		case created:
-			cause = b.cleanUpCreation(ctx, pg, odoo, target, cause, t)
+			cause = b.cleanUpCreation(ctx, pg, odoo, target, cause, t, run.id())
 		}
 		run.finish(ctx, cause)
 		return "", false, cause
@@ -171,39 +171,50 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 	// closed run to their end, and ctx is checked after each, so the reopen
 	// never races them and a finished TEMPLATE is always known.
 	detached := context.WithoutCancel(ctx)
-	if _, err := b.runSQL(detached, pg, maintenanceDatabase, quiesceScript, map[string]string{"name": source}); err != nil {
+	err = run.phase(ctx, StepCopy, ResourceDatabase, target, func(*meter) error {
+		if _, err := b.runSQL(detached, pg, maintenanceDatabase, quiesceScript, map[string]string{"name": source}); err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := b.waitNoSessions(ctx, pg, source); err != nil {
+			return err
+		}
+		if _, err := b.runSQL(detached, pg, maintenanceDatabase, templateScript,
+			map[string]string{"source": source, "target": target, "role": envspec.StagingRole}); err != nil {
+			return err
+		}
+		created = true
+		return ctx.Err()
+	})
+	if err != nil {
 		return fail(err)
-	}
-	if ctx.Err() != nil {
-		return fail(ctx.Err())
-	}
-	if err := b.waitNoSessions(ctx, pg, source); err != nil {
-		return fail(err)
-	}
-	if _, err := b.runSQL(detached, pg, maintenanceDatabase, templateScript,
-		map[string]string{"source": source, "target": target, "role": envspec.StagingRole}); err != nil {
-		return fail(err)
-	}
-	created = true
-	if ctx.Err() != nil {
-		return fail(ctx.Err())
 	}
 	hasFilestore, err := b.pathExists(ctx, odoo, filestorePath(source))
 	if err != nil {
 		return fail(err)
 	}
 	if hasFilestore {
-		if err := b.copyPath(detached, odoo, filestorePath(source), filestorePath(target)); err != nil {
+		err := run.phase(ctx, StepCopy, ResourceFilestore, target, func(*meter) error {
+			if err := b.copyPath(detached, odoo, filestorePath(source), filestorePath(target)); err != nil {
+				return err
+			}
+			return ctx.Err()
+		})
+		if err != nil {
 			return fail(err)
-		}
-		if ctx.Err() != nil {
-			return fail(ctx.Err())
 		}
 	}
 	if err := reopen(); err != nil {
 		return fail(err)
 	}
-	report, log, err := b.runAdaptHelper(ctx, odoo, target, neutralize, true)
+	var report adaptReport
+	var log string
+	err = run.phase(ctx, StepAdapt, ResourceDatabase, target, func(*meter) (err error) {
+		report, log, err = b.runAdaptHelper(ctx, odoo, target, neutralize, true)
+		return err
+	})
 	if err != nil {
 		series, neutralized, err = fail(err)
 		if log != "" && ctx.Err() == nil {
@@ -211,8 +222,10 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 		}
 		return series, neutralized, err
 	}
+	publish := t.start(run.id(), StepPublish, Subject{Kind: ResourceDatabase, Name: target})
 	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, publishScript,
 		map[string]string{"name": target, "owner": envspec.PostgresUser}); err != nil {
+		publish.finish(ctx, err)
 		return fail(err)
 	}
 	record := datasetRecord{Schema: 1, Origin: recordOrigin{Kind: "cloned", Source: source, Time: time.Now().UTC()},

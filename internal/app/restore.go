@@ -219,7 +219,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 			return err
 		}
 		if !parts.none() {
-			if _, err := b.dropDataset(ctx, pg, odoo, req.Name, parts, t); err != nil {
+			if _, err := b.dropDataset(ctx, pg, odoo, req.Name, parts, t, ""); err != nil {
 				return err
 			}
 		}
@@ -236,7 +236,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 			}
 			cause = leftInPreparation("restore", tmp, cause)
 		} else {
-			cause = b.cleanUpCreation(ctx, pg, odoo, tmp, cause, t)
+			cause = b.cleanUpCreation(ctx, pg, odoo, tmp, cause, t, run.id())
 		}
 		run.finish(ctx, cause)
 		return cause
@@ -255,20 +255,29 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	if err := b.prepareDatabase(ctx, pg, tmp, tmp, preparedExtensions(b.cfg.Postgres, extensions)); err != nil {
 		return fail(err)
 	}
-	if err := b.loadDatabase(ctx, pg, tmp, plan.db); err != nil {
-		return fail(err)
-	}
-	if _, err := b.runSQL(ctx, pg, tmp, reassignScript, map[string]string{"loader": tmp, "odoo": envspec.PostgresUser}); err != nil {
-		return fail(err)
-	}
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, dropLoaderScript, map[string]string{"name": tmp}); err != nil {
-		return fail(err)
-	}
-	files, err := b.loadFilestore(ctx, odoo, tmp, req, plan)
+	err = run.phase(ctx, StepLoad, ResourceDatabase, req.Name, func(m *meter) error {
+		if err := b.loadDatabase(ctx, pg, tmp, plan.db, m); err != nil {
+			return err
+		}
+		if _, err := b.runSQL(ctx, pg, tmp, reassignScript, map[string]string{"loader": tmp, "odoo": envspec.PostgresUser}); err != nil {
+			return err
+		}
+		_, err := b.runSQL(ctx, pg, maintenanceDatabase, dropLoaderScript, map[string]string{"name": tmp})
+		return err
+	})
 	if err != nil {
 		return fail(err)
 	}
-	result.Filestore = files > 0
+	if plan.hasFilestore() {
+		err := run.phase(ctx, StepLoad, ResourceFilestore, req.Name, func(m *meter) error {
+			files, err := b.loadFilestore(ctx, odoo, tmp, req, plan, m)
+			result.Filestore = files > 0
+			return err
+		})
+		if err != nil {
+			return fail(err)
+		}
+	}
 	series, err := b.databaseSeries(ctx, pg, tmp)
 	switch {
 	case err != nil:
@@ -281,7 +290,12 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	}
 	result.Series = series
 	if neutralize, reset := !req.NoNeutralize, !req.KeepIdentity; neutralize || reset {
-		report, log, err := b.runAdaptHelper(ctx, odoo, tmp, neutralize, reset)
+		var report adaptReport
+		var log string
+		err := run.phase(ctx, StepAdapt, ResourceDatabase, req.Name, func(*meter) (err error) {
+			report, log, err = b.runAdaptHelper(ctx, odoo, tmp, neutralize, reset)
+			return err
+		})
 		if err != nil {
 			err = fail(err)
 			if log != "" && ctx.Err() == nil {
@@ -294,6 +308,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 
 	// From here on, the restored data is never removed by failure handling,
 	// and a failure says what already completed (ADR 0012 §7).
+	publish := t.start(run.id(), StepPublish, Subject{Kind: ResourceDatabase, Name: req.Name})
 	var done []ResourceReport
 	keep := func(err error, where string) error {
 		if result.Replaced {
@@ -307,7 +322,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		parts, err := b.datasetParts(ctx, pg, odoo, req.Name)
 		var removed []ResourceKind
 		if err == nil {
-			removed, err = b.dropDataset(ctx, pg, odoo, req.Name, parts, t)
+			removed, err = b.dropDataset(ctx, pg, odoo, req.Name, parts, t, publish.id())
 		}
 		for _, kind := range removed {
 			done = append(done, ResourceReport{Name: req.Name + " " + string(kind), Action: ActionRemoved})
@@ -434,7 +449,7 @@ func (b boundEnvironment) backupExtensions(ctx context.Context, pg runtime.Conta
 	}()
 	cmd := []string{"pg_restore", "--section=pre-data", "-f", "-"}
 	stderr := &lastLines{max: 50}
-	exit, err := b.pipeExec(ctx, pg, postgresSystemUser, cmd, copyFile(db.Path), pw, stderr)
+	exit, err := b.pipeExec(ctx, pg, postgresSystemUser, cmd, copyFile(db.Path, nil), pw, stderr)
 	pw.Close()
 	serr := <-scanned
 	switch {
@@ -446,22 +461,31 @@ func (b boundEnvironment) backupExtensions(ctx context.Context, pg runtime.Conta
 	return found, serr
 }
 
-// copyFile produces the content of a host file.
-func copyFile(path string) func(io.Writer) error {
+// copyFile produces the content of a host file, counted by m when set.
+func copyFile(path string, m *meter) func(io.Writer) error {
 	return func(w io.Writer) error {
 		f, err := os.Open(path)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
+		if m != nil {
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			m.expect(info.Size())
+			w = io.MultiWriter(w, m)
+		}
 		_, err = io.Copy(w, f)
 		return err
 	}
 }
 
 // loadDatabase streams the database part into tmp, in the postgres
-// container, as the role made for this load, which has the same name.
-func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database) error {
+// container, as the role made for this load, which has the same name. m
+// counts what is read of the backup.
+func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database, m *meter) error {
 	var cmd []string
 	var produce func(io.Writer) error
 	switch db.Format {
@@ -486,7 +510,8 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 			if _, err := io.WriteString(w, "\\restrict "+key+"\n"); err != nil {
 				return err
 			}
-			return archive.FilterRestrict(w, r)
+			m.expect(z.DumpSize())
+			return archive.FilterRestrict(w, io.TeeReader(r, m))
 		}
 	case archive.PgCustom:
 		cmd = []string{"pg_restore", "-U", tmp, "--no-owner", "--no-acl", "--exit-on-error"}
@@ -495,7 +520,7 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 			cmd = append(cmd, "--no-comments")
 		}
 		cmd = append(cmd, "-d", connectTo(tmp))
-		produce = copyFile(db.Path)
+		produce = copyFile(db.Path, m)
 	default:
 		return fmt.Errorf("%w: format %s", ErrDatabase, db.Format)
 	}
@@ -510,31 +535,31 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 	return nil
 }
 
-// loadFilestore streams the filestore part, if any, into tmp's filestore.
+// hasFilestore reports whether the backup comes with a filestore part.
+func (p restorePlan) hasFilestore() bool {
+	return p.db.Format == archive.OdooZip || p.filestore != ""
+}
+
+// loadFilestore streams the filestore part into tmp's filestore; m counts
+// the content of its files.
 func (b boundEnvironment) loadFilestore(ctx context.Context, odoo runtime.ContainerInfo, tmp string,
-	req RestoreDatabaseRequest, plan restorePlan) (int, error) {
-	var produce func(io.Writer) error
+	req RestoreDatabaseRequest, plan restorePlan, m *meter) (int, error) {
 	files := 0
-	switch {
-	case plan.db.Format == archive.OdooZip:
+	produce := func(w io.Writer) error {
+		var err error
+		files, err = archive.WriteFilestoreTar(w, plan.filestore, req.Filestore, m.expect, m)
+		return err
+	}
+	if plan.db.Format == archive.OdooZip {
 		produce = func(w io.Writer) error {
 			z, err := archive.OpenOdooZip(plan.db.Path)
 			if err != nil {
 				return err
 			}
 			defer z.Close()
-			entries := z.Filestore()
-			files, err = archive.WriteOdooZipFilestoreTar(w, entries)
+			files, err = archive.WriteOdooZipFilestoreTar(w, z.Filestore(), m.expect, m)
 			return err
 		}
-	case plan.filestore != "":
-		produce = func(w io.Writer) error {
-			var err error
-			files, err = archive.WriteFilestoreTar(w, plan.filestore, req.Filestore)
-			return err
-		}
-	default:
-		return 0, nil
 	}
 	stderr := &lastLines{max: 50}
 	exit, err := b.pipeExec(ctx, odoo, "", []string{"sh", "-c", filestoreExtractScript, "sh", filestorePath(tmp)}, produce, nil, stderr)

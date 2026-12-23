@@ -447,7 +447,7 @@ func (s WorkspaceService) DropDatabase(ctx context.Context, req DropDatabaseRequ
 		if !confirmed {
 			return fmt.Errorf("%w: database %q was not dropped", ErrNotConfirmed, req.Name)
 		}
-		removed, err := b.dropDataset(ctx, pg, odoo, req.Name, parts, tracker)
+		removed, err := b.dropDataset(ctx, pg, odoo, req.Name, parts, tracker, "")
 		result.Removed = append(result.Removed, removed...)
 		return err
 	})
@@ -475,15 +475,16 @@ func (b boundEnvironment) datasetParts(ctx context.Context, pg, odoo runtime.Con
 
 // dropDataset removes the parts of dataset name that exist, in order:
 // database, filestore, record (ADR 0012 §8). It asks nothing; a failure
-// after a removal is partial and says how to finish.
-func (b boundEnvironment) dropDataset(ctx context.Context, pg, odoo runtime.ContainerInfo, name string, parts datasetParts, tracker *tracker) ([]ResourceKind, error) {
+// after a removal is partial and says how to finish. Its steps go under
+// parent ("" for top-level steps).
+func (b boundEnvironment) dropDataset(ctx context.Context, pg, odoo runtime.ContainerInfo, name string, parts datasetParts, tracker *tracker, parent string) ([]ResourceKind, error) {
 	removed := []ResourceKind{}
 	var done []ResourceReport
 	remove := func(kind ResourceKind, present bool, do func() error) error {
 		if !present {
 			return nil
 		}
-		run := tracker.start("", StepRemove, Subject{Kind: kind, Name: name})
+		run := tracker.start(parent, StepRemove, Subject{Kind: kind, Name: name})
 		err := do()
 		run.finish(ctx, err)
 		if err != nil {
