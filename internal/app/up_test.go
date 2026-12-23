@@ -37,6 +37,9 @@ type resourceEngine struct {
 	// the next StartExec returns, one exiting 0 when nil.
 	sessionCalls []sessionCall
 	nextSession  *fakeSession
+	// sessionFor, when set, gives the session of a request, or nil for the
+	// usual answer.
+	sessionFor func(runtime.ExecRequest) *fakeSession
 	// execCalls records non-interactive execs other than readiness probes;
 	// execOutput answers them, readiness probes answering probeExit when nil.
 	execCalls  []sessionCall

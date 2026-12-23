@@ -132,14 +132,14 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 		return result, err
 	}
 	stderr := &lastLines{max: 50}
-	run, err := b.containers.ExecContainer(ctx, pg.ID, runtime.ExecRequest{
+	exit, err := b.runRemote(ctx, pg, runtime.ExecRequest{
 		Cmd: []string{"pg_dump", "-U", envspec.PostgresUser, "--no-owner", "-d", connectTo(req.Name)}, User: postgresSystemUser,
 		Stdout: dump, Stderr: stderr})
 	if err != nil {
 		return result, err
 	}
-	if run.ExitCode != 0 {
-		return result, fmt.Errorf("%w: pg_dump exited %d: %s", ErrDatabase, run.ExitCode, stderr.String())
+	if exit != 0 {
+		return result, fmt.Errorf("%w: pg_dump exited %d: %s", ErrDatabase, exit, stderr.String())
 	}
 	has, err := b.pathExists(ctx, odoo, filestorePath(req.Name))
 	if err != nil {
@@ -212,7 +212,7 @@ func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.Cont
 		consumed <- outcome{files, err}
 	}()
 	stderr := &lastLines{max: 50}
-	run, err := b.containers.ExecContainer(ctx, odoo.ID, runtime.ExecRequest{
+	exit, err := b.runRemote(ctx, odoo, runtime.ExecRequest{
 		Cmd: []string{"tar", "--warning=no-file-changed", "--warning=no-file-removed", "--warning=no-file-shrank",
 			"-c", "-C", filestorePath(name), "."}, Stdout: pw, Stderr: stderr})
 	pw.CloseWithError(err)
@@ -225,8 +225,8 @@ func (b boundEnvironment) streamFilestore(ctx context.Context, odoo runtime.Cont
 	}
 	// GNU tar exits 1 when a file changed, grew or vanished while it was
 	// read: Odoo kept working during the export, which A4.1 accepts.
-	if run.ExitCode > 1 {
-		return got.files, fmt.Errorf("%w: tar exited %d: %s", ErrDatabase, run.ExitCode, stderr.String())
+	if exit > 1 {
+		return got.files, fmt.Errorf("%w: tar exited %d: %s", ErrDatabase, exit, stderr.String())
 	}
 	return got.files, nil
 }

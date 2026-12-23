@@ -93,6 +93,11 @@ func (e *resourceEngine) StartExec(_ context.Context, containerID string, req ru
 		return nil, fmt.Errorf("container %s is not running", containerID)
 	}
 	e.sessionCalls = append(e.sessionCalls, sessionCall{containerID: containerID, req: req})
+	if e.sessionFor != nil {
+		if s := e.sessionFor(req); s != nil {
+			return s, nil
+		}
+	}
 	code := 0
 	if e.sessionOutput != nil {
 		var stdout, stderr string
