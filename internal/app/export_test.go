@@ -198,7 +198,7 @@ func TestExportDatabaseFilestoreChangedDuringTar(t *testing.T) {
 		t.Fatalf("tar exit 1: %v", err)
 	}
 	var tarCmd []string
-	for _, c := range f.engine.execCalls {
+	for _, c := range f.engine.sessionCalls {
 		if c.req.Cmd[0] == "tar" {
 			tarCmd = c.req.Cmd
 		}

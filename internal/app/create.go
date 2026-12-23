@@ -302,10 +302,9 @@ func (b boundEnvironment) runCreateHelper(ctx context.Context, odoo runtime.Cont
 // session, so a cancelled ctx signals it (ADR 0010 §7). It returns its
 // stdout, the last lines of its stderr, and its exit code.
 func (b boundEnvironment) runHelperSession(ctx context.Context, odoo runtime.ContainerInfo, args []string, stdin []byte) ([]byte, string, int, error) {
-	store, ok := b.engine.(runtime.SessionStore)
-	if !ok {
-		return nil, "", 0, fmt.Errorf("%w: runtime connection %q cannot run commands in containers",
-			ErrRuntimeUnsupported, b.binding.Connection.Alias)
+	store, err := b.sessionStore()
+	if err != nil {
+		return nil, "", 0, err
 	}
 	var stdout bytes.Buffer
 	stderr := &lastLines{max: 50}

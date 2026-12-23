@@ -231,7 +231,10 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: req.Name})
 	fail := func(cause error) error {
 		if ctx.Err() != nil {
-			cause = leftInPreparation("restore", tmp, ctx.Err())
+			if !errors.Is(cause, ErrTerminationUnconfirmed) {
+				cause = ctx.Err()
+			}
+			cause = leftInPreparation("restore", tmp, cause)
 		} else {
 			cause = b.cleanUpCreation(ctx, pg, odoo, tmp, cause, t)
 		}
@@ -559,7 +562,7 @@ func (b boundEnvironment) pipeExec(ctx context.Context, c runtime.ContainerInfo,
 		pw.CloseWithError(err)
 		produced <- err
 	}()
-	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: cmd, User: user, Stdin: pr, Stdout: stdout, Stderr: stderr})
+	exit, err := b.runRemote(ctx, c, runtime.ExecRequest{Cmd: cmd, User: user, Stdin: pr, Stdout: stdout, Stderr: stderr})
 	pr.CloseWithError(errCommandEnded)
 	perr := <-produced
 	if err != nil {
@@ -568,7 +571,7 @@ func (b boundEnvironment) pipeExec(ctx context.Context, c runtime.ContainerInfo,
 	if perr != nil && !errors.Is(perr, errCommandEnded) {
 		return 0, fmt.Errorf("%w: %w", ErrDatabase, perr)
 	}
-	return result.ExitCode, nil
+	return exit, nil
 }
 
 // moveFilestore renames tmp's filestore to name's.
