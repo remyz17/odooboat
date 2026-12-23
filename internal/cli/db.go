@@ -159,7 +159,8 @@ func newDBRestoreCommand(deps Dependencies, global *globalFlags) *cobra.Command 
 			"hidden from Odoo, then neutralized and given a new identity, unless\n" +
 			"--no-neutralize or --keep-identity. An existing NAME is replaced only with\n" +
 			"--replace, which asks for confirmation on a terminal and needs --yes otherwise.\n" +
-			"A restore that fails leaves NAME untouched.",
+			"A restore that fails leaves NAME untouched. The backup is loaded by a role of its\n" +
+			"own, which has no right on the server.",
 		Args: exactArgs(2, "the database name and the file to restore"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			result, err := deps.datasets().RestoreDatabase(cmd.Context(), app.RestoreDatabaseRequest{

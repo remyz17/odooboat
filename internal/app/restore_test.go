@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/remyz17/odooboat/internal/envspec"
+	"github.com/remyz17/odooboat/internal/runtime"
 )
 
 const testDump = "-- dump\n\\restrict K\nSET a;\n\\unrestrict K\n"
@@ -361,6 +362,17 @@ func TestRestoreDatabaseInterrupted(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || len(tmp) != 1 || Hint(err) != "run odooboat db drop "+tmp[0]+" to remove it" {
 		t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
 	}
+	fake.onScript = nil
+	if roles := restoreRoles(fake); !slices.Equal(roles, tmp) {
+		t.Fatalf("roles left = %v", roles)
+	}
+	if _, err := f.service.DropDatabase(context.Background(), DropDatabaseRequest{Selector: f.selector, Name: tmp[0],
+		Wait: WaitOptions{Policy: WaitFailFast}, Confirm: yes}); err != nil {
+		t.Fatal(err)
+	}
+	if len(tmpDatabases(fake)) != 0 || len(restoreRoles(fake)) != 0 {
+		t.Errorf("after db drop: databases %v, roles %v", tmpDatabases(fake), restoreRoles(fake))
+	}
 }
 
 // A filestore or record left by an earlier failed drop must not be taken
@@ -432,6 +444,100 @@ func TestRestoreRefusesExtension(t *testing.T) {
 			}
 			if asked || created || fake.dbs["prod"] == nil || len(fake.dbs) != 1 {
 				t.Errorf("asked %v, created %v, databases %v", asked, created, fake.dbs)
+			}
+		})
+	}
+}
+
+// restoreRoles are the loader roles left in the cluster.
+func restoreRoles(p *pgFake) []string {
+	var out []string
+	for role := range p.roles {
+		if strings.HasPrefix(role, "ob-restore-") {
+			out = append(out, role)
+		}
+	}
+	return out
+}
+
+// The backup is loaded by a role made for it, whose objects Odoo's role
+// takes over; the superuser is not in the database once it is loaded, which
+// pgFake checks (ADR 0015 §3).
+func TestRestoreLoader(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	for name, file := range map[string]string{
+		"odoo zip":    odooZipFile(t, "18.0", map[string]string{"aa/x": "1"}),
+		"custom dump": customDump(t, 15),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := f.databases(map[string]*fakeDatabase{})
+			var ownerAtLoad string
+			fake.onScript = func(script string) {
+				if script == "pg_restore" || strings.HasPrefix(script, "\\restrict ") {
+					ownerAtLoad = fake.dbs[tmpDatabases(fake)[0]].owner
+				}
+				if script == seriesScript && len(restoreRoles(fake)) != 0 {
+					t.Error("the loader outlives the load")
+				}
+			}
+			if _, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: file}); err != nil {
+				t.Fatal(err)
+			}
+			if ownerAtLoad != envspec.StagingRole {
+				t.Errorf("owner during the load = %q", ownerAtLoad)
+			}
+			if d := fake.dbs["prod"]; d.loader != "" || !slices.Equal(d.extensions, []string{"pg_trgm"}) || len(restoreRoles(fake)) != 0 {
+				t.Errorf("prod = %+v, roles %v", d, fake.roles)
+			}
+		})
+	}
+}
+
+// PostgreSQL 12 has no trusted extension: the superuser creates them all,
+// and pg_restore may not comment on them.
+func TestRestorePostgres12(t *testing.T) {
+	const preData = "CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog;\nCREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA public;\n"
+	for extra, want := range map[string]struct {
+		extensions []string
+		noComments bool
+	}{
+		"  postgres: 12\n": {[]string{"pg_trgm", "hstore"}, true},
+		"":                 {[]string{"pg_trgm"}, false},
+	} {
+		engine := newResourceEngine(t)
+		engine.images[postgresRef(t, 12)] = runtime.ImageInfo{ID: "sha256:" + strings.Repeat("4", 64), Arch: "arm64", Env: []string{"PG_MAJOR=12"}}
+		engine.images["sha256:"+strings.Repeat("4", 64)] = engine.images[postgresRef(t, 12)]
+		f := newLifecycle(t, engine, extra)
+		f.mustUp()
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.preData = preData
+		if _, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 14)}); err != nil {
+			t.Fatalf("%q: %v", extra, err)
+		}
+		i := slices.IndexFunc(fake.calls, func(c sqlCall) bool { return c.script == "pg_restore" })
+		if got := fake.dbs["prod"].extensions; !slices.Equal(got, want.extensions) || slices.Contains(fake.calls[i].cmd, "--no-comments") != want.noComments {
+			t.Errorf("%q: extensions %v, pg_restore %q", extra, got, fake.calls[i].cmd)
+		}
+	}
+}
+
+func TestRestoreFailureDropsLoader(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	for name, fail := range map[string]func(*pgFake){
+		"load":              func(p *pgFake) { p.loadFail = true },
+		"reassignment":      func(p *pgFake) { p.failOn = "REASSIGN OWNED" },
+		"database creation": func(p *pgFake) { p.failOn = "CREATE DATABASE" },
+		"extension":         func(p *pgFake) { p.failOn = "RESET ROLE" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			prod := odooDatabase("18.0.1.3")
+			fake := f.databases(map[string]*fakeDatabase{"prod": prod})
+			fail(fake)
+			_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Replace: true, Confirm: yes})
+			if !errors.Is(err, ErrDatabase) || len(tmpDatabases(fake)) != 0 || len(restoreRoles(fake)) != 0 || fake.dbs["prod"] != prod {
+				t.Fatalf("err = %v, databases %v, roles %v", err, tmpDatabases(fake), restoreRoles(fake))
 			}
 		})
 	}
