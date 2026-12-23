@@ -336,3 +336,20 @@ func TestDownWithoutPostgresWarnsAboutAKilledJob(t *testing.T) {
 		t.Errorf("warnings = %q, containers = %v", result.Warnings, f.engine.containers)
 	}
 }
+
+// After a reboot PostgreSQL is stopped too: the reset waits for it.
+func TestUpResetsAfterPostgresStarts(t *testing.T) {
+	f := newModuleFixture(t)
+	job, odoo := f.killedJob("demo"), f.odooName()
+	f.engine.containers[job].State = runtime.ContainerExited
+	postgres := ""
+	for name, c := range f.engine.containers {
+		if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RolePostgres {
+			postgres, c.State = name, runtime.ContainerExited
+		}
+	}
+	f.mustUp()
+	if want := []string{"start " + postgres, "sql reset", "remove " + job, "start " + odoo}; !slices.Equal(f.engine.calls, want) {
+		t.Errorf("calls = %v, want %v", f.engine.calls, want)
+	}
+}

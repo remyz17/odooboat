@@ -139,7 +139,7 @@ func (s WorkspaceService) ModuleTest(ctx context.Context, req ModuleTestRequest)
 	result := ModuleTestResult{Modules: []ModuleTestReport{}, Failures: []TestFailure{}, Skips: []TestSkip{},
 		Messages: []ModuleMessage{}, Problems: []string{}, Warnings: []string{}}
 	if req.Database != "" && (req.Keep || req.Demo) {
-		return result, fmt.Errorf("%w: keep and demo apply to a throwaway database, not to %q", ErrModule, req.Database)
+		return result, fmt.Errorf("%w: keep and demo apply to a throwaway database, not to %q", ErrModuleRefused, req.Database)
 	}
 	modules, err := moduleNames(ModuleActionUpdate, req.Modules)
 	if err != nil {
@@ -152,10 +152,10 @@ func (s WorkspaceService) ModuleTest(ctx context.Context, req ModuleTestRequest)
 	err = s.withEnvironment(ctx, req.Selector, OperationModuleTest, req.Wait, req.Reporter, func(ctx context.Context, env LockedEnvironment) error {
 		result.Environment, result.Preferences = env.Name, env.Preferences
 		je, err := s.openJobEnvironment(ctx, env, "test", t)
+		result.Warnings = append(result.Warnings, je.warnings...)
 		if err != nil {
 			return err
 		}
-		result.Warnings = append(result.Warnings, je.warnings...)
 		if err := je.b.removeLeftoverThrowaways(ctx, je.pg, je.odoo, t); err != nil {
 			return err
 		}
@@ -303,9 +303,7 @@ func (s WorkspaceService) testExisting(ctx context.Context, je jobEnvironment, m
 	if err != nil {
 		return err
 	}
-	if states, err = b.resetTransient(ctx, pg, db, states, &result.Warnings); err != nil {
-		return err
-	}
+	states, transient := afterReset(states)
 	var missing []string
 	for _, m := range modules {
 		if !slices.ContainsFunc(states, func(st moduleState) bool { return st.Name == m && st.State == "installed" }) {
@@ -322,6 +320,9 @@ func (s WorkspaceService) testExisting(ctx context.Context, je jobEnvironment, m
 	job, err := je.jobFor(desired, "test", db, helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
 		Update: modules, Tags: req.Tags})
 	if err != nil {
+		return err
+	}
+	if err := b.resetTransient(ctx, pg, db, transient, &result.Warnings); err != nil {
 		return err
 	}
 	run := je.runStopped(ctx, desired, job, db, testSubject(modules), t,

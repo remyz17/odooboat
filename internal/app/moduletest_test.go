@@ -328,7 +328,7 @@ func TestModuleTestExistingNoResult(t *testing.T) {
 func TestModuleTestExistingNotInstalled(t *testing.T) {
 	f := newTestFixture(t, testReport(nil))
 	_, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}, Database: "demo"})
-	if !errors.Is(err, ErrModule) || !strings.Contains(Hint(err), "odooboat module install crm") {
+	if !errors.Is(err, ErrModuleRefused) || !strings.Contains(Hint(err), "odooboat module install crm") {
 		t.Fatalf("err = %v, hint %q", err, Hint(err))
 	}
 	if len(f.engine.calls) != 0 {
@@ -392,7 +392,7 @@ func TestModuleTestDatabaseWithKeep(t *testing.T) {
 	for _, req := range []ModuleTestRequest{{Keep: true}, {Demo: true}} {
 		req.Database, req.Modules = "demo", []string{"sale"}
 		f.pg.calls = nil
-		if _, err := f.test(context.Background(), req); !errors.Is(err, ErrModule) || len(f.pg.calls) != 0 {
+		if _, err := f.test(context.Background(), req); !errors.Is(err, ErrModuleRefused) || len(f.pg.calls) != 0 {
 			t.Errorf("err = %v after %d queries", err, len(f.pg.calls))
 		}
 	}

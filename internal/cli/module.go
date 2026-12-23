@@ -62,6 +62,7 @@ func newModuleActionCommand(deps Dependencies, global *globalFlags, action app.M
 			}
 			result, err := operation(deps.modules())(cmd.Context(), req)
 			if err != nil && !result.Ran {
+				global.warn(result.Warnings) // what changed before the refusal
 				return err
 			}
 			if printErr := global.print(deps, result, moduleText(result), result.Warnings); printErr != nil {
@@ -107,6 +108,7 @@ func newModuleTestCommand(deps Dependencies, global *globalFlags) *cobra.Command
 			result, err := deps.modules().ModuleTest(cmd.Context(), app.ModuleTestRequest{Selector: global.selector(cmd, deps),
 				Database: database, Modules: args, Tags: tags, Demo: demo, Keep: keep, Wait: lockWait, Reporter: global.reporter()})
 			if err != nil && !result.Ran {
+				global.warn(result.Warnings) // what changed before the refusal
 				return err
 			}
 			if printErr := global.print(deps, result, moduleTestText(result), result.Warnings); printErr != nil {

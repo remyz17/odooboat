@@ -164,15 +164,15 @@ func (s WorkspaceService) ModuleUpdate(ctx context.Context, req ModuleRequest) (
 // their order.
 func moduleNames(action ModuleAction, names []string) ([]string, error) {
 	if len(names) == 0 {
-		return nil, fmt.Errorf("%w: no module given", ErrModule)
+		return nil, fmt.Errorf("%w: no module given", ErrModuleRefused)
 	}
 	var out []string
 	for _, n := range names {
 		if !ValidModuleName(n) {
-			return nil, fmt.Errorf("%w: invalid module name %q: names match %s", ErrModule, n, ModuleNameRule)
+			return nil, fmt.Errorf("%w: invalid module name %q: names match %s", ErrModuleRefused, n, ModuleNameRule)
 		}
 		if action == ModuleActionUninstall && n == "base" {
-			return nil, fmt.Errorf("%w: base cannot be uninstalled", ErrModule)
+			return nil, fmt.Errorf("%w: base cannot be uninstalled", ErrModuleRefused)
 		}
 		if !slices.Contains(out, n) {
 			out = append(out, n)
@@ -197,7 +197,7 @@ func (s WorkspaceService) requireStarted(sel Selector) error {
 
 // notInstalledError refuses modules that must be installed in db.
 func notInstalledError(names []string, db string) error {
-	return WithHint(fmt.Errorf("%w: %s not installed in database %q", ErrModule, describeModules(names), db),
+	return WithHint(fmt.Errorf("%w: %s not installed in database %q", ErrModuleRefused, describeModules(names), db),
 		"odooboat module install "+strings.Join(names, " "))
 }
 
@@ -227,10 +227,10 @@ func (s WorkspaceService) runModules(ctx context.Context, action ModuleAction, o
 func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, action ModuleAction, modules []string,
 	req ModuleRequest, t *tracker, result *ModuleResult) error {
 	je, err := s.openJobEnvironment(ctx, env, "module", t)
+	result.Warnings = append(result.Warnings, je.warnings...)
 	if err != nil {
 		return err
 	}
-	result.Warnings = append(result.Warnings, je.warnings...)
 	b, pg, odoo := je.b, je.pg, je.odoo
 	db, err := b.moduleDatabase(ctx, pg, req.Database, req.Reporter, false)
 	if err != nil {
@@ -242,9 +242,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if err != nil {
 		return err
 	}
-	if states, err = b.resetTransient(ctx, pg, db, states, &result.Warnings); err != nil {
-		return err
-	}
+	states, transient := afterReset(states)
 
 	// What each requested module needs; the others are unchanged.
 	known := map[string]moduleState{}
@@ -252,11 +250,13 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 		known[st.Name] = st
 	}
 	unchanged := map[string]ModuleReport{}
-	var pending, notInstalled []string
+	var pending, notInstalled, unknown []string
 	for _, m := range modules {
 		st, ok := known[m]
 		installed := ok && st.State == "installed"
 		switch {
+		case action == ModuleActionUninstall && !ok:
+			unknown = append(unknown, m)
 		case action == ModuleActionUpdate && !installed:
 			notInstalled = append(notInstalled, m)
 		case action == ModuleActionInstall && installed, action == ModuleActionUninstall && !installed:
@@ -269,10 +269,20 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if len(notInstalled) > 0 {
 		return notInstalledError(notInstalled, db)
 	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("%w: %s unknown in database %q", ErrModuleRefused, describeModules(unknown), db)
+	}
 	if len(pending) == 0 {
+		if err := b.resetTransient(ctx, pg, db, transient, &result.Warnings); err != nil {
+			return err
+		}
 		result.OK, result.URL = true, odooURL(odoo)
 		result.Modules = mergeModuleReports(modules, unchanged, nil)
 		return nil
+	}
+	desired, err := s.desiredFor(je)
+	if err != nil {
+		return err
 	}
 	confirmed := []string{}
 	if action == ModuleActionUninstall {
@@ -280,14 +290,13 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 			return err
 		}
 	}
-
-	desired, err := s.desiredFor(je)
-	if err != nil {
-		return err
-	}
 	job, err := je.jobFor(desired, "module", db, helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
 		Modules: pending, Confirmed: confirmed})
 	if err != nil {
+		return err
+	}
+	// Last: a refused operation changes nothing.
+	if err := b.resetTransient(ctx, pg, db, transient, &result.Warnings); err != nil {
 		return err
 	}
 	run := je.runStopped(ctx, desired, job, db, Subject{Kind: ResourceModules, Name: string(action) + " " + strings.Join(pending, ",")}, t,
@@ -347,34 +356,37 @@ func (b boundEnvironment) moduleStates(ctx context.Context, pg runtime.Container
 	return states, nil
 }
 
-// resetTransient resets the states a run that died left (ADR 0013 A1.1)
-// and returns the states as the reset left them.
-func (b boundEnvironment) resetTransient(ctx context.Context, pg runtime.ContainerInfo, db string, states []moduleState,
-	warnings *[]string) ([]moduleState, error) {
-	var names []string
-	for _, st := range states {
-		if strings.HasPrefix(st.State, "to ") {
-			names = append(names, st.Name)
-		}
-	}
-	if len(names) == 0 {
-		return states, nil
-	}
-	if _, err := b.runSQL(ctx, pg, db, resetModuleStatesScript, nil); err != nil {
-		return nil, err
-	}
-	*warnings = append(*warnings, fmt.Sprintf("%s left in a transient state by an interrupted run and %s reset",
-		describeModules(names), map[bool]string{true: "was", false: "were"}[len(names) == 1]))
-	reset := slices.Clone(states)
+// afterReset are states as resetTransient leaves them, and the modules it
+// would reset: an operation is checked on them before anything changes.
+func afterReset(states []moduleState) (reset []moduleState, transient []string) {
+	reset = slices.Clone(states)
 	for i, st := range reset {
 		switch st.State {
 		case "to install":
 			reset[i].State = "uninstalled"
 		case "to upgrade", "to remove":
 			reset[i].State = "installed"
+		default:
+			continue
 		}
+		transient = append(transient, st.Name)
 	}
-	return reset, nil
+	return reset, transient
+}
+
+// resetTransient resets the states a run that died left (ADR 0013 A1.1);
+// transient are the modules concerned, and nothing is done without any.
+func (b boundEnvironment) resetTransient(ctx context.Context, pg runtime.ContainerInfo, db string, transient []string,
+	warnings *[]string) error {
+	if len(transient) == 0 {
+		return nil
+	}
+	if _, err := b.runSQL(ctx, pg, db, resetModuleStatesScript, nil); err != nil {
+		return err
+	}
+	*warnings = append(*warnings, fmt.Sprintf("%s left in a transient state by an interrupted run and %s reset",
+		describeModules(transient), map[bool]string{true: "was", false: "were"}[len(transient) == 1]))
+	return nil
 }
 
 // describeModules words module names: "module a" or "modules a, b".
@@ -408,8 +420,8 @@ func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput,
 		return !report.Unfinished, nil
 	case report.Error != nil:
 		return !report.Unfinished, fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message)
-	case len(report.Problems) > 0:
-		return !report.Unfinished, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
+	case len(report.Problems) > 0: // the helper's own checks, before any change
+		return !report.Unfinished, fmt.Errorf("%w: %s", ErrModuleRefused, strings.Join(report.Problems, "; "))
 	}
 	return !report.Unfinished, fmt.Errorf("%w: module %s failed (exit %d)", ErrModule, action, out.ExitCode)
 }
@@ -461,15 +473,15 @@ func readBackReports(action ModuleAction, requested []string, before map[string]
 }
 
 // dependentsScript lists, transitively, the modules that depend on the
-// comma-joined modules of psql variable modules and are not already being
-// removed, as Odoo's downstream_dependencies does.
+// comma-joined modules of psql variable modules, as Odoo's
+// downstream_dependencies does once the transient states are reset.
 const dependentsScript = `WITH RECURSIVE dependents(name) AS (
   SELECT unnest(string_to_array(:'modules', ','))
   UNION
   SELECT m.name FROM ir_module_module_dependency d
   JOIN ir_module_module m ON m.id = d.module_id
   JOIN dependents ON d.name = dependents.name
-  WHERE m.state NOT IN ('uninstalled', 'uninstallable', 'to remove')
+  WHERE m.state NOT IN ('uninstalled', 'uninstallable', 'to install')
 )
 SELECT coalesce(json_agg(name ORDER BY name), '[]') FROM dependents
 WHERE name <> ALL(string_to_array(:'modules', ','));

@@ -130,10 +130,15 @@ func TestModuleFailedPrintsResult(t *testing.T) {
 	}
 
 	// A refusal before the job prints no result.
-	fake = &fakeModules{result: app.ModuleResult{}, err: fmt.Errorf("%w: module crm not installed", app.ErrModule)}
-	r = runModules(t, fake, "--output", "json", "module", "update", "crm")
-	if r.code != ExitError || r.stdout != "" {
-		t.Fatalf("refusal: exit %d, stdout %q", r.code, r.stdout)
+	refusal := fmt.Errorf("%w: module crm not installed", app.ErrModuleRefused)
+	if ErrorCode(refusal) != "module" || !strings.HasPrefix(refusal.Error(), "module operation refused: ") {
+		t.Errorf("refusal %q has code %s", refusal, ErrorCode(refusal))
+	}
+	// What the command changed before it is still said.
+	fake = &fakeModules{result: app.ModuleResult{Warnings: []string{"sale was reset"}}, err: refusal}
+	r = runModules(t, fake, "--progress", "plain", "--output", "json", "module", "update", "crm")
+	if r.code != ExitError || r.stdout != "" || !strings.Contains(r.stderr, "sale was reset") {
+		t.Fatalf("refusal: exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
 	}
 }
 
