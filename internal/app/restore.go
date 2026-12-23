@@ -58,6 +58,13 @@ const restoreTargetScript = `CREATE DATABASE :"name" OWNER :"role" ENCODING 'uni
 const renameScript = `ALTER DATABASE :"from" RENAME TO :"to";
 `
 
+// prepareUnaccentScript does what Odoo does when it creates a database with
+// unaccent: its indexes call the function, which PostgreSQL refuses unless
+// it is immutable, and pg_dump keeps no change to an extension's function.
+const prepareUnaccentScript = `CREATE EXTENSION unaccent WITH SCHEMA public;
+ALTER FUNCTION public.unaccent(text) IMMUTABLE;
+`
+
 // filestoreExtractScript extracts the tar on stdin into $1, as the
 // container user, whatever owners and modes the tar names.
 const filestoreExtractScript = `mkdir -p "$1" && tar -x --no-same-owner --no-same-permissions -C "$1"`
@@ -226,6 +233,16 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		return cause
 	}
 
+	// Only when the backup has it: its presence changes how Odoo searches.
+	unaccent, err := b.hasUnaccent(ctx, pg, plan.db)
+	if err != nil {
+		return fail(err)
+	}
+	if unaccent {
+		if _, err := b.runSQL(ctx, pg, tmp, prepareUnaccentScript, nil); err != nil {
+			return fail(err)
+		}
+	}
 	if err := b.loadDatabase(ctx, pg, tmp, plan.db); err != nil {
 		return fail(err)
 	}
@@ -320,6 +337,65 @@ func restoreSource(req RestoreDatabaseRequest) string {
 	return source
 }
 
+// hasUnaccent reports whether the database part creates the unaccent
+// extension. Only pg_restore reads a custom archive, so it runs in the
+// postgres container; the pre-data section holds no rows.
+func (b boundEnvironment) hasUnaccent(ctx context.Context, pg runtime.ContainerInfo, db archive.Database) (bool, error) {
+	if db.Format == archive.OdooZip {
+		z, err := archive.OpenOdooZip(db.Path)
+		if err != nil {
+			return false, fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+		defer z.Close()
+		r, err := z.DumpSQL()
+		if err != nil {
+			return false, fmt.Errorf("%w: %w", ErrDatabase, err)
+		}
+		defer r.Close()
+		found, err := archive.HasUnaccent(r)
+		if err != nil {
+			return false, fmt.Errorf("%w: reading %s: %w", ErrDatabase, db.Path, err)
+		}
+		return found, nil
+	}
+	pr, pw := io.Pipe()
+	var found bool
+	scanned := make(chan error, 1)
+	go func() {
+		var err error
+		if found, err = archive.HasUnaccent(pr); err == nil {
+			// pg_restore must be able to write the rest.
+			_, err = io.Copy(io.Discard, pr)
+		}
+		scanned <- err
+	}()
+	cmd := []string{"pg_restore", "--section=pre-data", "-f", "-"}
+	stderr := &lastLines{max: 50}
+	exit, err := b.pipeExec(ctx, pg, postgresSystemUser, cmd, copyFile(db.Path), pw, stderr)
+	pw.Close()
+	serr := <-scanned
+	switch {
+	case err != nil:
+		return false, err
+	case exit != 0:
+		return false, fmt.Errorf("%w: reading the archive failed (pg_restore exited %d): %s", ErrDatabase, exit, stderr.String())
+	}
+	return found, serr
+}
+
+// copyFile produces the content of a host file.
+func copyFile(path string) func(io.Writer) error {
+	return func(w io.Writer) error {
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(w, f)
+		return err
+	}
+}
+
 // loadDatabase streams the database part into tmp, in the postgres container.
 func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database) error {
 	var cmd []string
@@ -350,20 +426,12 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 		}
 	case archive.PgCustom:
 		cmd = []string{"pg_restore", "-U", envspec.PostgresUser, "--no-owner", "--no-acl", "--exit-on-error", "-d", tmp}
-		produce = func(w io.Writer) error {
-			f, err := os.Open(db.Path)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			_, err = io.Copy(w, f)
-			return err
-		}
+		produce = copyFile(db.Path)
 	default:
 		return fmt.Errorf("%w: format %s", ErrDatabase, db.Format)
 	}
 	stderr := &lastLines{max: 50}
-	exit, err := b.pipeExec(ctx, pg, postgresSystemUser, cmd, produce, stderr)
+	exit, err := b.pipeExec(ctx, pg, postgresSystemUser, cmd, produce, nil, stderr)
 	if err != nil {
 		return err
 	}
@@ -400,7 +468,7 @@ func (b boundEnvironment) loadFilestore(ctx context.Context, odoo runtime.Contai
 		return 0, nil
 	}
 	stderr := &lastLines{max: 50}
-	exit, err := b.pipeExec(ctx, odoo, "", []string{"sh", "-c", filestoreExtractScript, "sh", filestorePath(tmp)}, produce, stderr)
+	exit, err := b.pipeExec(ctx, odoo, "", []string{"sh", "-c", filestoreExtractScript, "sh", filestorePath(tmp)}, produce, nil, stderr)
 	if err != nil {
 		return files, err
 	}
@@ -417,7 +485,7 @@ var errCommandEnded = errors.New("the command stopped reading its input")
 // produce, such as an unsafe filestore entry, wins over the exit code it
 // causes.
 func (b boundEnvironment) pipeExec(ctx context.Context, c runtime.ContainerInfo, user string, cmd []string,
-	produce func(io.Writer) error, stderr io.Writer) (int, error) {
+	produce func(io.Writer) error, stdout, stderr io.Writer) (int, error) {
 	pr, pw := io.Pipe()
 	produced := make(chan error, 1)
 	go func() {
@@ -425,7 +493,7 @@ func (b boundEnvironment) pipeExec(ctx context.Context, c runtime.ContainerInfo,
 		pw.CloseWithError(err)
 		produced <- err
 	}()
-	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: cmd, User: user, Stdin: pr, Stderr: stderr})
+	result, err := b.containers.ExecContainer(ctx, c.ID, runtime.ExecRequest{Cmd: cmd, User: user, Stdin: pr, Stdout: stdout, Stderr: stderr})
 	pr.CloseWithError(errCommandEnded)
 	perr := <-produced
 	if err != nil {

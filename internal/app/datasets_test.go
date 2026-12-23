@@ -94,6 +94,10 @@ type pgFake struct {
 	loads           map[string]string
 	restoredVersion string
 	loadFail        bool
+	// preData is the SQL pg_restore prints for a custom dump's pre-data
+	// section; preDataFail makes it fail.
+	preData     string
+	preDataFail bool
 	// extracted lists the tar entries each filestore received.
 	extracted map[string][]string
 	// dumpFail and manifestFail make pg_dump and the helper manifest fail.
@@ -196,6 +200,12 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 			return "tar: ./aa: file changed as we read it\n", 1
 		}
 		return buf.String(), 0
+	}
+	if req.Cmd[0] == "pg_restore" && slices.Contains(req.Cmd, "--section=pre-data") {
+		if p.preDataFail {
+			return "pg_restore: error: injected\n", 1
+		}
+		return p.preData, 0
 	}
 	if req.Cmd[0] == "pg_restore" {
 		var db string
