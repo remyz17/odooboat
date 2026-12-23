@@ -52,9 +52,6 @@ type RestoreDatabaseResult struct {
 	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
 }
 
-const restoreTargetScript = `CREATE DATABASE :"name" OWNER :"role" ENCODING 'unicode' LC_COLLATE 'C' TEMPLATE template0;
-`
-
 const renameScript = `ALTER DATABASE :"from" RENAME TO :"to";
 `
 
@@ -218,15 +215,12 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 			}
 		}
 	}
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
-		return err
-	}
 	tmp, err := reservedName(config.ReservedDatabasePrefixes[1], dbs)
 	if err != nil {
 		return err
 	}
 	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: req.Name})
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, restoreTargetScript, map[string]string{"name": tmp, "role": envspec.StagingRole}); err != nil {
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, emptyDatabaseScript, map[string]string{"name": tmp, "role": envspec.StagingRole}); err != nil {
 		run.finish(ctx, err)
 		return err
 	}

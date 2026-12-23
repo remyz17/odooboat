@@ -48,18 +48,8 @@ func TestCreateDatabase(t *testing.T) {
 		if fmt.Sprint(req) != fmt.Sprint(want) {
 			t.Errorf("helper request = %v, want %v", req, want)
 		}
-		if !fake.roles[envspec.StagingRole] {
-			t.Error("staging role not created")
-		}
 		if got := fake.dbs["demo"].owner; got != envspec.PostgresUser {
 			t.Errorf("owner = %q, want published to %q", got, envspec.PostgresUser)
-		}
-		// The role exists before the helper runs, and publication comes after.
-		scripts := fake.order()
-		role := slices.IndexFunc(scripts, func(s string) bool { return strings.Contains(s, "pg_roles") })
-		publish := slices.IndexFunc(scripts, func(s string) bool { return strings.Contains(s, "OWNER TO") })
-		if role < 0 || publish < 0 || role > publish {
-			t.Errorf("scripts = %q", scripts)
 		}
 		var record map[string]any
 		if err := json.Unmarshal([]byte(fake.recordContent["demo"]), &record); err != nil {
@@ -300,7 +290,7 @@ func TestUpCreatesConfiguredDatabase(t *testing.T) {
 		if result := f.mustUp(); result.Database != nil {
 			t.Errorf("database = %+v", result.Database)
 		}
-		if len(fake.calls) != 0 {
+		if slices.ContainsFunc(fake.calls, func(c sqlCall) bool { return c.script == listDatabasesScript }) {
 			t.Errorf("psql calls = %v", fake.order())
 		}
 	})

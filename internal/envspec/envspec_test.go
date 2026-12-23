@@ -254,3 +254,19 @@ func TestJob(t *testing.T) {
 		t.Errorf("Job changed the odoo container")
 	}
 }
+
+// Odoo searches differently once unaccent is present, so the template
+// follows the option as Odoo reads it (ADR 0015 §4).
+func TestTemplateFor(t *testing.T) {
+	if got := TemplateFor(nil); got != "odooboat_template" {
+		t.Errorf("without the option: %q", got)
+	}
+	for value, want := range map[string]string{
+		"": Template, "False": Template, "0": Template, "no": Template, "off": Template, "None": Template,
+		"True": TemplateUnaccent, "1": TemplateUnaccent, "yes": TemplateUnaccent, "on": TemplateUnaccent,
+	} {
+		if got := TemplateFor(map[string]string{"unaccent": value}); got != want {
+			t.Errorf("unaccent = %q: %q, want %q", value, got, want)
+		}
+	}
+}

@@ -47,6 +47,12 @@ func TestValidateAuthored(t *testing.T) {
 			want:    "this Odoo option is managed by odooboat",
 		},
 		{
+			name:    "protected db_template",
+			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  odoo:\n    options:\n      db_template: mine\n",
+			class:   ErrAuthored,
+			want:    "new databases use the template that odooboat prepares",
+		},
+		{
 			name:    "protected addons_path",
 			project: "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n  odoo:\n    options:\n      addons_path: /opt\n",
 			class:   ErrAuthored,

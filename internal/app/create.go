@@ -111,14 +111,6 @@ type recordNeutralized struct {
 	Time time.Time `json:"time"`
 }
 
-// stagingRoleScript creates the preparation role when it is missing (ADR
-// 0012 A1.1). The role cannot log in.
-const stagingRoleScript = `SELECT NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'role') AS missing \gset
-\if :missing
-CREATE ROLE :"role" NOLOGIN;
-\endif
-`
-
 // publishScript hands a prepared database to Odoo: its last change.
 const publishScript = `ALTER DATABASE :"name" OWNER TO :"owner";
 `
@@ -254,9 +246,6 @@ func (s WorkspaceService) prepareDataset(ctx context.Context, b boundEnvironment
 		if _, err := b.dropDataset(ctx, pg, odoo, name, parts, t); err != nil {
 			return nil, "", err
 		}
-	}
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
-		return nil, "", err
 	}
 
 	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: name})

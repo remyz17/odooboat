@@ -14,8 +14,8 @@ var databaseNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]+$`)
 const DatabaseNameRule = `^[a-zA-Z0-9][a-zA-Z0-9_.-]+$`
 
 // ReservedDatabasePrefixes mark throwaway and in-progress datasets (ADR 0012
-// §1). A configured or user-chosen name never starts with one.
-var ReservedDatabasePrefixes = []string{"ob-test-", "ob-restore-"}
+// §1), and the templates of new ones (ADR 0015 §4). A configured or user-chosen name never starts with one.
+var ReservedDatabasePrefixes = []string{"ob-test-", "ob-restore-", "odooboat_template"}
 
 // ValidDatabaseName applies Odoo's name rule only; reserved prefixes pass.
 func ValidDatabaseName(name string) bool { return databaseNameRe.MatchString(name) }

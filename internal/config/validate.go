@@ -18,6 +18,7 @@ var ProtectedOdooOptions = map[string]string{
 	"db_port":          "the database port is bound by the environment's runtime",
 	"db_user":          "database credentials are managed by odooboat",
 	"db_password":      "database credentials are managed by odooboat",
+	"db_template":      "new databases use the template that odooboat prepares",
 	"db_name":          "the database is selected by the active dataset",
 	"data_dir":         "the data directory is fixed by the image contract",
 	"addons_path":      "use the addons field instead",

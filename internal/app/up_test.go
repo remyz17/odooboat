@@ -55,6 +55,9 @@ type resourceEngine struct {
 	jobBlock   chan struct{}
 	jobOutputs map[string]fakeJobOutput
 	specs      map[string]runtime.ContainerSpec // by container ID
+	// cluster answers psql when execOutput is nil, so that up can prepare
+	// the cluster in tests that are not about databases.
+	cluster *pgFake
 }
 
 type fakeJobOutput struct {
@@ -262,6 +265,18 @@ func (e *resourceEngine) ExecContainer(ctx context.Context, id string, req runti
 	}()
 	if c := e.byID(id); c == nil || c.State != runtime.ContainerRunning {
 		return runtime.ExecResult{}, fmt.Errorf("container %s is not running", id)
+	}
+	if e.execOutput == nil && len(req.Cmd) > 0 && req.Cmd[0] == "psql" {
+		if e.cluster == nil {
+			e.cluster = newPGFake(map[string]*fakeDatabase{})
+		}
+		out, code := e.cluster.exec(req)
+		w := req.Stdout
+		if code != 0 {
+			w = req.Stderr
+		}
+		_, _ = io.WriteString(w, out)
+		return runtime.ExecResult{ExitCode: code}, nil
 	}
 	if e.execOutput == nil {
 		return runtime.ExecResult{ExitCode: e.probeExit}, nil
