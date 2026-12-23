@@ -101,6 +101,7 @@ func TestDecodeMalformed(t *testing.T) {
 		{"unknown role", ResourceContainer, func(l map[string]string) { l[LabelRole] = "redis" }},
 		{"bad operation", ResourceContainer, func(l map[string]string) { l[LabelOperation] = "op-1" }},
 		{"postgres major on container", ResourceContainer, func(l map[string]string) { l[LabelPostgresMajor] = "16" }},
+		{"database on a server", ResourceContainer, func(l map[string]string) { l[LabelDatabase] = "demo" }},
 		{"control character", ResourceContainer, func(l map[string]string) { l[LabelDisplayProject] = "acme\n" }},
 		{"long display", ResourceContainer, func(l map[string]string) { l[LabelDisplayProject] = strings.Repeat("a", 129) }},
 		{"bad created-by", ResourceContainer, func(l map[string]string) { l[LabelCreatedBy] = "other/1.0" }},
@@ -242,5 +243,25 @@ func TestCheckImageLabels(t *testing.T) {
 	err := CheckImageLabels(claiming)
 	if !errors.Is(err, ErrInvalidOwnership) || !strings.Contains(err.Error(), "odooboat.data.x, odooboat.workspace") {
 		t.Fatalf("claiming image: err = %v", err)
+	}
+}
+
+func TestDatabaseOfAJob(t *testing.T) {
+	o := environmentOwnership(RoleJob)
+	o.Database = "My base"
+	labels, err := o.Labels(ResourceContainer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claim := DecodeOwnership(ResourceContainer, labels); claim.State != ClaimValid || claim.Ownership.Database != "My base" {
+		t.Fatalf("claim = %+v", claim)
+	}
+	labels[LabelDatabase] = ""
+	if claim := DecodeOwnership(ResourceContainer, labels); claim.State != ClaimMalformed {
+		t.Fatalf("empty database: claim = %+v", claim)
+	}
+	delete(labels, LabelDatabase) // a job of an older odooboat
+	if claim := DecodeOwnership(ResourceContainer, labels); claim.State != ClaimValid || claim.Ownership.Database != "" {
+		t.Fatalf("no database: claim = %+v", claim)
 	}
 }

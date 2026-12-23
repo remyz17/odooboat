@@ -170,5 +170,6 @@ func (d downText) RenderText(p *ui.Printer) error {
 	rows = append(rows, resourceRows(p, d.Kept, word(string(app.ActionKept), ui.ToneNone))...)
 	rows = append(rows, resourceRows(p, d.Skipped, word("skipped", ui.ToneWarn))...)
 	p.Rows(rows...)
+	p.Warnings(d.Warnings)
 	return p.Err()
 }

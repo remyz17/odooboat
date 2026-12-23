@@ -46,7 +46,7 @@ func newDownCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return global.print(deps, result, downText(result), nil)
+			return global.print(deps, result, downText(result), result.Warnings)
 		},
 	}
 	addOverrideFlags(cmd)

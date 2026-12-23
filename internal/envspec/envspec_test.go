@@ -205,7 +205,7 @@ func TestJob(t *testing.T) {
 	odooHash := d.Odoo.Hash
 	const op = "6f1c2d3e-4444-4444-8444-444444444444"
 	request := []byte(`{"protocol":1}`)
-	job, err := d.Job("module", op, request)
+	job, err := d.Job("module", op, "demo", request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestJob(t *testing.T) {
 	}
 	claim := runtime.DecodeOwnership(runtime.ResourceContainer, job.Spec.Labels)
 	if claim.State != runtime.ClaimValid || claim.Ownership.Role != runtime.RoleJob || claim.Ownership.OperationID != op ||
-		claim.Ownership.Spec != job.Hash || job.Role != runtime.RoleJob {
+		claim.Ownership.Spec != job.Hash || job.Role != runtime.RoleJob || claim.Ownership.Database != "demo" {
 		t.Errorf("claim = %+v, hash %s", claim, job.Hash)
 	}
 	if claim.Ownership.EnvironmentID != inputs().Identity.EnvironmentID || claim.Ownership.WorkspaceID != inputs().Identity.WorkspaceID {
@@ -238,11 +238,11 @@ func TestJob(t *testing.T) {
 		!reflect.DeepEqual(job.Files[1], File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request}) {
 		t.Errorf("files = %+v", job.Files)
 	}
-	other, err := d.Job("module", op, []byte(`{"protocol":2}`))
+	other, err := d.Job("module", op, "demo", []byte(`{"protocol":2}`))
 	if err != nil || other.Hash == job.Hash {
 		t.Errorf("hash does not follow the request: %v", err)
 	}
-	test, err := d.Job("test", op, request)
+	test, err := d.Job("test", op, "", request)
 	if err != nil {
 		t.Fatal(err)
 	}

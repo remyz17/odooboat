@@ -214,11 +214,15 @@ func New(in Inputs) (Desired, error) {
 // ownershipLabels are the labels of a resource of this environment, created
 // by operation id.OperationID.
 func ownershipLabels(id Identity, kind runtime.ResourceType, role runtime.Role, spec string, postgresMajor int) (map[string]string, error) {
+	return ownership(id, role, spec, postgresMajor).Labels(kind)
+}
+
+func ownership(id Identity, role runtime.Role, spec string, postgresMajor int) runtime.Ownership {
 	return runtime.Ownership{
 		Scope: runtime.ScopeEnvironment, WorkspaceID: id.WorkspaceID, EnvironmentID: id.EnvironmentID,
 		Role: role, OperationID: id.OperationID, Spec: spec, PostgresMajor: postgresMajor,
 		DisplayProject: id.Project, DisplayEnvironment: id.Environment, CreatedBy: "odooboat/" + id.Version,
-	}.Labels(kind)
+	}
 }
 
 // JobCmd runs a helper command, module or test, on the request copied with
@@ -229,9 +233,11 @@ func JobCmd(command string) []string {
 }
 
 // Job derives the job container that runs the helper's command for
-// operation operationID from the Odoo container, so that the two cannot drift: same image, mounts, volume,
-// network and odoo.conf, no published port (ADR 0013 §3).
-func (d Desired) Job(command, operationID string, request []byte) (Container, error) {
+// operation operationID from the Odoo container, so that the two cannot
+// drift: same image, mounts, volume, network and odoo.conf, no published
+// port (ADR 0013 §3). database labels it when the server serves that
+// database, for the run that finds the job of a killed one (A3.1).
+func (d Desired) Job(command, operationID, database string, request []byte) (Container, error) {
 	id := d.identity
 	id.OperationID = operationID
 	name, err := runtime.JobName(id.Project, id.Environment, id.EnvironmentID, operationID)
@@ -246,7 +252,9 @@ func (d Desired) Job(command, operationID string, request []byte) (Container, er
 	files := append(slices.Clone(d.Odoo.Files), File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request})
 	job := Container{Role: runtime.RoleJob, Spec: spec, Files: files}
 	job.Hash = specHash(job.Spec, job.Files)
-	if job.Spec.Labels, err = ownershipLabels(id, runtime.ResourceContainer, runtime.RoleJob, job.Hash, 0); err != nil {
+	owner := ownership(id, runtime.RoleJob, job.Hash, 0)
+	owner.Database = database
+	if job.Spec.Labels, err = owner.Labels(runtime.ResourceContainer); err != nil {
 		return Container{}, err
 	}
 	return job, nil

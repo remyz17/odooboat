@@ -241,10 +241,9 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	}
 	result.Warnings = desired.Warnings
 
-	leftovers, err := removeLeftoverJobs(ctx, stores.containers, env.WorkspaceID, env.Binding.ID, t)
-	result.Resources = append(result.Resources, leftovers...)
+	leftovers, err := stopLeftoverJobs(ctx, stores.containers, env.WorkspaceID, env.Binding.ID)
 	if err != nil {
-		return result, partial(err, result.Resources)
+		return result, err
 	}
 
 	observed, err := observe(ctx, stores, desired)
@@ -255,7 +254,7 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	if err != nil {
 		return result, err
 	}
-	stale, err := staleResources(ctx, stores, desired, identity)
+	stale, err := staleResources(ctx, stores, desired, identity, leftovers)
 	if err != nil {
 		return result, err
 	}
@@ -264,6 +263,15 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	}
 
 	for _, step := range steps {
+		if step.role == runtime.RoleOdoo && step.container != nil {
+			// PostgreSQL is ready, and odoo would resume what a killed
+			// module operation left (ADR 0013 A3.1).
+			removed, err := settleBeforeOdoo(ctx, env, leftovers, t, &result.Warnings)
+			result.Resources = append(result.Resources, removed...)
+			if err != nil {
+				return result, partial(err, result.Resources)
+			}
+		}
 		run := t.start("", step.stepKind(), step.subject())
 		if err := applyStep(ctx, stores, step); err != nil {
 			run.finish(ctx, err)
@@ -297,6 +305,22 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	}
 	result.Database, err = s.ensureConfiguredDataset(ctx, env, *create, t)
 	return result, err
+}
+
+// settleBeforeOdoo settles the jobs up stopped, once PostgreSQL is ready.
+func settleBeforeOdoo(ctx context.Context, env LockedEnvironment, jobs []leftoverJob, t *tracker, warnings *[]string) ([]ResourceReport, error) {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	b, err := boundFromLocked(env)
+	if err != nil {
+		return nil, err
+	}
+	pg, err := b.running(ctx, runtime.RolePostgres)
+	if err != nil {
+		return nil, err
+	}
+	return b.settleLeftoverJobs(ctx, pg, jobs, t, warnings)
 }
 
 // datasetCreateOptions turns database.create into creation options, nil
@@ -605,12 +629,15 @@ func planUp(d envspec.Desired, o observed, id envspec.Identity) ([]step, error) 
 
 // staleResources lists owned resources whose names are not desired anymore,
 // such as those left by a renamed project. They are reported, never touched
-// by up; down removes stale containers.
-func staleResources(ctx context.Context, e lifecycleEngine, d envspec.Desired, id envspec.Identity) ([]ResourceReport, error) {
+// by up; down removes stale containers. up settles jobs itself.
+func staleResources(ctx context.Context, e lifecycleEngine, d envspec.Desired, id envspec.Identity, jobs []leftoverJob) ([]ResourceReport, error) {
 	filter := runtime.LabelFilter{runtime.LabelWorkspace: id.WorkspaceID, runtime.LabelEnvironment: id.EnvironmentID}
 	desired := map[string]bool{d.Network.Name: true, d.Postgres.Spec.Name: true, d.Odoo.Spec.Name: true}
 	for _, v := range d.Volumes {
 		desired[v.Name] = true
+	}
+	for _, job := range jobs {
+		desired[job.info.Name] = true
 	}
 	var stale []ResourceReport
 	containers, err := e.containers.ListContainers(ctx, filter)
