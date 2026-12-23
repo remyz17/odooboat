@@ -247,7 +247,7 @@ func (s WorkspaceService) testThrowaway(ctx context.Context, je jobEnvironment, 
 
 // installedModules are those of modules installed in db.
 func (b boundEnvironment) installedModules(ctx context.Context, pg runtime.ContainerInfo, db string, modules []string) ([]string, error) {
-	states, err := b.moduleStates(ctx, pg, db, modules)
+	states, err := b.moduleStates(ctx, pg, db)
 	installed := []string{}
 	for _, m := range modules {
 		if slices.ContainsFunc(states, func(st moduleState) bool { return st.Name == m && st.State == "installed" }) {
@@ -261,7 +261,7 @@ func (b boundEnvironment) installedModules(ctx context.Context, pg runtime.Conta
 // after a run that did not finish; none when it cannot be read.
 func (b boundEnvironment) readBackTested(ctx context.Context, pg runtime.ContainerInfo, db string, modules []string) []ModuleTestReport {
 	reports := []ModuleTestReport{}
-	states, err := b.moduleStates(ctx, pg, db, modules)
+	states, err := b.moduleStates(ctx, pg, db)
 	if err != nil {
 		return reports
 	}
@@ -299,7 +299,7 @@ func (s WorkspaceService) testExisting(ctx context.Context, je jobEnvironment, m
 		return err
 	}
 	result.Database = db
-	states, err := b.moduleStates(ctx, pg, db, modules)
+	states, err := b.moduleStates(ctx, pg, db)
 	if err != nil {
 		return err
 	}
