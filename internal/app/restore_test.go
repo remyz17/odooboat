@@ -336,7 +336,7 @@ func TestRestorePreparesUnaccent(t *testing.T) {
 		})
 	}
 
-	t.Run("an unreadable custom dump drops the temporary database", func(t *testing.T) {
+	t.Run("an unreadable custom dump changes nothing", func(t *testing.T) {
 		fake := f.databases(map[string]*fakeDatabase{})
 		fake.preDataFail = true
 		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
@@ -404,5 +404,35 @@ func TestRestoreReplaceFailureSaysWhatCompleted(t *testing.T) {
 	tmp := tmpDatabases(fake)
 	if !strings.Contains(err.Error(), `database "prod" was removed`) || len(tmp) != 1 || !strings.Contains(Hint(err), tmp[0]) {
 		t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
+	}
+}
+
+// Only a superuser may create most extensions: such a backup is refused
+// before the question and before any change (ADR 0015 §3).
+func TestRestoreRefusesExtension(t *testing.T) {
+	const statements = "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;\nCREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public;\n"
+	const both = statements + "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public;\n"
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	for name, tc := range map[string]struct{ file, preData, want string }{
+		"odoo zip":    {odooZipOf(t, statements+testDump, "18.0", nil), "", "needs the PostgreSQL extension pg_stat_statements, which only a superuser can create"},
+		"custom dump": {customDump(t, 15), statements, "needs the PostgreSQL extension pg_stat_statements, which only a superuser can create"},
+		"several":     {customDump(t, 15), both, "needs the PostgreSQL extensions pg_stat_statements, postgis, which only a superuser can create"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3")})
+			fake.preData = tc.preData
+			asked, created := false, false
+			fake.onScript = func(script string) { created = created || strings.Contains(script, "CREATE DATABASE") }
+			_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: tc.file, Replace: true,
+				Confirm: func(context.Context, string) (bool, error) { asked = true; return true, nil }})
+			if !errors.Is(err, ErrIncompatibleData) || !strings.Contains(err.Error(), tc.want) ||
+				Hint(err) != "drop it from the source database, if nothing uses it, then make the backup again" {
+				t.Fatalf("err = %v (hint %q)", err, Hint(err))
+			}
+			if asked || created || fake.dbs["prod"] == nil || len(fake.dbs) != 1 {
+				t.Errorf("asked %v, created %v, databases %v", asked, created, fake.dbs)
+			}
+		})
 	}
 }

@@ -178,6 +178,13 @@ func planRestore(req RestoreDatabaseRequest, cfg config.ResolvedConfig) (restore
 
 func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment, pg, odoo runtime.ContainerInfo,
 	req RestoreDatabaseRequest, plan restorePlan, result *RestoreDatabaseResult, t *tracker) error {
+	extensions, err := b.backupExtensions(ctx, pg, plan.db)
+	if err != nil {
+		return err
+	}
+	if err := refuseExtensions(extensions); err != nil {
+		return err
+	}
 	dbs, err := b.listDatabases(ctx, pg)
 	if err != nil {
 		return err
@@ -234,11 +241,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	}
 
 	// Only when the backup has it: its presence changes how Odoo searches.
-	unaccent, err := b.hasUnaccent(ctx, pg, plan.db)
-	if err != nil {
-		return fail(err)
-	}
-	if unaccent {
+	if slices.Contains(extensions, archive.Extension{Name: "unaccent", Schema: "public"}) {
 		if _, err := b.runSQL(ctx, pg, tmp, prepareUnaccentScript, nil); err != nil {
 			return fail(err)
 		}
@@ -337,33 +340,49 @@ func restoreSource(req RestoreDatabaseRequest) string {
 	return source
 }
 
-// hasUnaccent reports whether the database part creates the unaccent
-// extension. Only pg_restore reads a custom archive, so it runs in the
-// postgres container; the pre-data section holds no rows.
-func (b boundEnvironment) hasUnaccent(ctx context.Context, pg runtime.ContainerInfo, db archive.Database) (bool, error) {
+// refuseExtensions refuses a backup that needs an extension the role
+// loading it may not create (ADR 0015 §3).
+func refuseExtensions(extensions []archive.Extension) error {
+	refused := archive.RefusedExtensions(extensions)
+	if len(refused) == 0 {
+		return nil
+	}
+	noun := "extension"
+	if len(refused) > 1 {
+		noun = "extensions"
+	}
+	return WithHint(fmt.Errorf("%w: the backup needs the PostgreSQL %s %s, which only a superuser can create",
+		ErrIncompatibleData, noun, strings.Join(refused, ", ")),
+		"drop it from the source database, if nothing uses it, then make the backup again")
+}
+
+// backupExtensions lists the extensions the database part creates. Only
+// pg_restore reads a custom archive, so it runs in the postgres container;
+// the pre-data section holds no rows.
+func (b boundEnvironment) backupExtensions(ctx context.Context, pg runtime.ContainerInfo, db archive.Database) ([]archive.Extension, error) {
 	if db.Format == archive.OdooZip {
 		z, err := archive.OpenOdooZip(db.Path)
 		if err != nil {
-			return false, fmt.Errorf("%w: %w", ErrDatabase, err)
+			return nil, fmt.Errorf("%w: %w", ErrDatabase, err)
 		}
 		defer z.Close()
 		r, err := z.DumpSQL()
 		if err != nil {
-			return false, fmt.Errorf("%w: %w", ErrDatabase, err)
+			return nil, fmt.Errorf("%w: %w", ErrDatabase, err)
 		}
 		defer r.Close()
-		found, err := archive.HasUnaccent(r)
+		found, err := archive.Extensions(r)
 		if err != nil {
-			return false, fmt.Errorf("%w: reading %s: %w", ErrDatabase, db.Path, err)
+			return nil, fmt.Errorf("%w: reading %s: %w", ErrDatabase, db.Path, err)
 		}
 		return found, nil
 	}
 	pr, pw := io.Pipe()
-	var found bool
+	var found []archive.Extension
 	scanned := make(chan error, 1)
 	go func() {
 		var err error
-		if found, err = archive.HasUnaccent(pr); err == nil {
+		if found, err = archive.Extensions(pr); err == nil {
 			// pg_restore must be able to write the rest.
 			_, err = io.Copy(io.Discard, pr)
 		}
@@ -376,9 +395,9 @@ func (b boundEnvironment) hasUnaccent(ctx context.Context, pg runtime.ContainerI
 	serr := <-scanned
 	switch {
 	case err != nil:
-		return false, err
+		return nil, err
 	case exit != 0:
-		return false, fmt.Errorf("%w: reading the archive failed (pg_restore exited %d): %s", ErrDatabase, exit, stderr.String())
+		return nil, fmt.Errorf("%w: reading the archive failed (pg_restore exited %d): %s", ErrDatabase, exit, stderr.String())
 	}
 	return found, serr
 }
