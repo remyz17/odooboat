@@ -24,6 +24,11 @@ const testDump = "-- dump\n\\restrict K\nSET a;\n\\unrestrict K\n"
 // odooZipFile writes an Odoo zip: dump.sql, filestore entries, manifest.
 func odooZipFile(t *testing.T, major string, filestore map[string]string) string {
 	t.Helper()
+	return odooZipOf(t, testDump, major, filestore)
+}
+
+func odooZipOf(t *testing.T, dump, major string, filestore map[string]string) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "backup.zip")
 	f, err := os.Create(path)
 	if err != nil {
@@ -37,7 +42,7 @@ func odooZipFile(t *testing.T, major string, filestore map[string]string) string
 		}
 		io.WriteString(e, content)
 	}
-	add("dump.sql", testDump)
+	add("dump.sql", dump)
 	for name, content := range filestore {
 		add("filestore/"+name, content)
 	}
@@ -287,6 +292,56 @@ func TestRestoreDatabase(t *testing.T) {
 		tmp := tmpDatabases(fake)
 		if err == nil || len(tmp) != 1 || !strings.Contains(Hint(err), tmp[0]) {
 			t.Fatalf("err = %v (hint %q), tmp %v", err, Hint(err), tmp)
+		}
+	})
+}
+
+// Odoo's indexes call unaccent(text), which PostgreSQL accepts only once it
+// is immutable. Odoo alters it at creation, and no dump keeps that.
+func TestRestorePreparesUnaccent(t *testing.T) {
+	const create = "CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;\n"
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	for name, tc := range map[string]struct {
+		file    string
+		preData string
+		want    bool
+	}{
+		"odoo zip with it":       {file: odooZipOf(t, create+testDump, "18.0", nil), want: true},
+		"odoo zip without it":    {file: odooZipFile(t, "18.0", nil)},
+		"custom dump with it":    {file: customDump(t, 15), preData: create, want: true},
+		"custom dump without it": {file: customDump(t, 15), preData: "SET a;\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := f.databases(map[string]*fakeDatabase{})
+			fake.preData = tc.preData
+			if _, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: tc.file}); err != nil {
+				t.Fatal(err)
+			}
+			prepared, loaded := -1, -1
+			for i, c := range fake.calls {
+				switch {
+				case strings.Contains(c.script, "ALTER FUNCTION public.unaccent(text) IMMUTABLE"):
+					prepared = i
+					if !strings.HasPrefix(c.db, "ob-restore-") {
+						t.Errorf("prepared in %q", c.db)
+					}
+				case c.script == "pg_restore" || strings.HasPrefix(c.script, "\\restrict "):
+					loaded = i
+				}
+			}
+			if (prepared >= 0) != tc.want || loaded < 0 || prepared > loaded {
+				t.Errorf("prepared at %d, loaded at %d, want prepared %v", prepared, loaded, tc.want)
+			}
+		})
+	}
+
+	t.Run("an unreadable custom dump drops the temporary database", func(t *testing.T) {
+		fake := f.databases(map[string]*fakeDatabase{})
+		fake.preDataFail = true
+		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)})
+		if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "injected") || len(tmpDatabases(fake)) != 0 || len(fake.loads) != 0 {
+			t.Fatalf("err = %v, tmp %v", err, tmpDatabases(fake))
 		}
 	})
 }
