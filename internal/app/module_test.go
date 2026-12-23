@@ -27,7 +27,6 @@ func (p *pgFake) moduleSQL(call sqlCall) (string, int, bool) {
 		if p.failStates {
 			return "ERROR: injected\n", 1, true
 		}
-		wanted := strings.Split(call.vars["modules"], ",")
 		type row struct {
 			Name    string `json:"name"`
 			State   string `json:"state"`
@@ -35,9 +34,7 @@ func (p *pgFake) moduleSQL(call sqlCall) (string, int, bool) {
 		}
 		rows := []row{}
 		for name, m := range p.modules {
-			if slices.Contains(wanted, name) || strings.HasPrefix(m.state, "to ") {
-				rows = append(rows, row{name, m.state, m.version})
-			}
+			rows = append(rows, row{name, m.state, m.version})
 		}
 		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 		out, _ := json.Marshal(rows)
@@ -643,5 +640,35 @@ func TestModuleUninstallAsksForTransientDependents(t *testing.T) {
 	}
 	if asked != "Uninstall sale and their dependents b? Their data is deleted." {
 		t.Errorf("asked %q", asked)
+	}
+}
+
+// An interrupted run reports what it changed, dependencies included, as a
+// finished one does.
+func TestModuleReadBackListsEveryChange(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["dep"] = &fakeModule{state: "uninstalled"}
+	f.pg.modules["gone"] = &fakeModule{state: "installed", version: "18.0.1.0"}
+	f.pg.modules["bumped"] = &fakeModule{state: "installed", version: "18.0.1.0"}
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) {
+		*f.pg.modules["dep"] = fakeModule{state: "installed", version: "18.0.2.0"}
+		*f.pg.modules["gone"] = fakeModule{state: "uninstalled"}
+		f.pg.modules["bumped"].version = "18.0.1.1"
+		f.pg.modules["listed"] = &fakeModule{state: "uninstalled"} // by update_list()
+		f.pg.modules["crm"].state = "to install"
+		return "", "Killed\n", 137
+	}
+	result, err := f.run(context.Background(), ModuleActionInstall, "demo", "crm")
+	if !errors.Is(err, ErrModule) {
+		t.Fatalf("err = %v", err)
+	}
+	want := []ModuleReport{
+		{Name: "crm", Requested: true, Before: "uninstalled", After: "uninstalled", Outcome: "failed"},
+		{Name: "bumped", Before: "installed", After: "installed", VersionBefore: "18.0.1.0", VersionAfter: "18.0.1.1", Outcome: "updated"},
+		{Name: "dep", Before: "uninstalled", After: "installed", VersionAfter: "18.0.2.0", Outcome: "installed"},
+		{Name: "gone", Before: "installed", After: "uninstalled", VersionBefore: "18.0.1.0", Outcome: "uninstalled"},
+	}
+	if !slices.Equal(result.Modules, want) {
+		t.Errorf("modules = %+v", result.Modules)
 	}
 }

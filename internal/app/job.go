@@ -195,7 +195,7 @@ func (b boundEnvironment) resetAfterJob(ctx context.Context, pg runtime.Containe
 	if !slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == db && d.AllowConnections }) {
 		return nil
 	}
-	states, err := b.moduleStates(ctx, pg, db, nil)
+	states, err := b.moduleStates(ctx, pg, db)
 	if err != nil {
 		return err
 	}

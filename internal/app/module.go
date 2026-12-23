@@ -135,11 +135,10 @@ type moduleState struct {
 	Version string `json:"version"`
 }
 
-// moduleStatesScript reads the requested modules and every module left in
-// a transient state; psql variable modules holds the comma-joined names.
+// moduleStatesScript reads every module, so that two readings tell what a
+// run changed.
 const moduleStatesScript = `SELECT coalesce(json_agg(json_build_object('name', name, 'state', state, 'version', coalesce(latest_version, '')) ORDER BY name), '[]')
-FROM ir_module_module
-WHERE name = ANY(string_to_array(:'modules', ',')) OR state IN ('to install', 'to upgrade', 'to remove');
+FROM ir_module_module;
 `
 
 // resetModuleStatesScript is what Odoo's reset_modules_state runs on every
@@ -238,7 +237,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	}
 	result.Database = db
 
-	states, err := b.moduleStates(ctx, pg, db, modules)
+	states, err := b.moduleStates(ctx, pg, db)
 	if err != nil {
 		return err
 	}
@@ -306,7 +305,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if run.ReadBack {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout())
 		defer cancel()
-		if after, err := b.moduleStates(rctx, pg, db, modules); err == nil {
+		if after, err := b.moduleStates(rctx, pg, db); err == nil {
 			result.Modules = readBackReports(action, modules, known, after)
 		}
 	}
@@ -343,9 +342,9 @@ func (b boundEnvironment) moduleDatabase(ctx context.Context, pg runtime.Contain
 	return db, b.checkSeries(ctx, db)
 }
 
-// moduleStates reads the requested modules and those in a transient state.
-func (b boundEnvironment) moduleStates(ctx context.Context, pg runtime.ContainerInfo, db string, modules []string) ([]moduleState, error) {
-	out, err := b.runSQL(ctx, pg, db, moduleStatesScript, map[string]string{"modules": strings.Join(modules, ",")})
+// moduleStates reads the modules of db, by name.
+func (b boundEnvironment) moduleStates(ctx context.Context, pg runtime.ContainerInfo, db string) ([]moduleState, error) {
+	out, err := b.runSQL(ctx, pg, db, moduleStatesScript, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -445,16 +444,13 @@ func mergeModuleReports(requested []string, unchanged map[string]ModuleReport, r
 	return merged
 }
 
-// readBackReports are the requested modules as read back after a job that
-// was interrupted or gave no result: what the job committed stays.
+// readBackReports are the requested modules, then the others that changed,
+// as read back after a job that was interrupted or gave no result: what the
+// job committed stays.
 func readBackReports(action ModuleAction, requested []string, before map[string]moduleState, after []moduleState) []ModuleReport {
 	reports := []ModuleReport{}
-	for _, name := range requested {
+	report := func(name string, a moduleState) ModuleReport {
 		b := before[name]
-		var a moduleState
-		if i := slices.IndexFunc(after, func(st moduleState) bool { return st.Name == name }); i >= 0 {
-			a = after[i]
-		}
 		outcome := "failed"
 		switch {
 		case b.State != "installed" && a.State == "installed":
@@ -466,8 +462,22 @@ func readBackReports(action ModuleAction, requested []string, before map[string]
 		case action == ModuleActionInstall && b.State == "installed", action == ModuleActionUninstall && b.State != "installed":
 			outcome = "unchanged"
 		}
-		reports = append(reports, ModuleReport{Name: name, Requested: true, Before: b.State, After: a.State,
-			VersionBefore: b.Version, VersionAfter: a.Version, Outcome: outcome})
+		return ModuleReport{Name: name, Requested: slices.Contains(requested, name), Before: b.State, After: a.State,
+			VersionBefore: b.Version, VersionAfter: a.Version, Outcome: outcome}
+	}
+	for _, name := range requested {
+		var a moduleState
+		if i := slices.IndexFunc(after, func(st moduleState) bool { return st.Name == name }); i >= 0 {
+			a = after[i]
+		}
+		reports = append(reports, report(name, a))
+	}
+	for _, a := range after {
+		// The others are listed for a change, not for having been added to
+		// the list of modules.
+		if r := report(a.Name, a); !r.Requested && slices.Contains([]string{"installed", "updated", "uninstalled"}, r.Outcome) {
+			reports = append(reports, r)
+		}
 	}
 	return reports
 }
