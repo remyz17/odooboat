@@ -443,6 +443,51 @@ class ModuleOf(unittest.TestCase):
         for name in ("odoo.modules.loading", "py.warnings", "", "odoo.addons"):
             self.assertEqual(helper.module_of(name), "", name)
 
+    def test_core_messages_name_the_module(self):
+        """The wordings of odoo/modules and ir_module.py, 16.0 to 20.0."""
+        for logger, message in (
+            ("odoo.modules.module", "Missing `license` key in manifest for 'sale_x', defaulting to LGPL-3"),
+            ("odoo.modules.module", "Missing `author` key in manifest for 'sale_x', defaulting to 'Odoo S.A.'"),
+            ("odoo.modules.module", "Couldn't load module sale_x"),
+            ("odoo.modules.module", "The module sale_x has an incompatible version, setting installable=False"),
+            ("odoo.modules.module", "module sale_x: manifest not found"),
+            ("odoo.modules.module_graph", "module sale_x: some depends are not loaded (y), skipped"),
+            ("odoo.modules.graph", "module sale_x: not installable, skipped"),
+            ("odoo.modules.loading", "The models ['x.y'] have no access rules in module sale_x, consider adding some, like:\nid,name"),
+            ("odoo.modules.loading", "File data/a.xml is imported twice in module sale_x data"),
+            ("odoo.modules.loading", "Module sale_x demo data failed to install, installed without demo data"),
+            ("odoo.modules.loading", "module sale_x: key 'demo_xml' is deprecated in favor of 'demo' for file 'a.xml'."),
+            ("odoo.addons.base.models.ir_module", "module sale_x: description is empty!"),
+        ):
+            self.assertEqual(helper.module_of(logger, message), "sale_x", message)
+
+    def test_core_messages_without_a_module(self):
+        for logger, message, module in (
+            ("odoo.modules.loading", "Some modules are not loaded, some dependencies or manifest may be missing: ['a']", ""),
+            ("odoo.modules.loading", "Transient module states were reset", ""),
+            ("odoo.modules.loading", "module base cannot be loaded! (hint: verify addons-path)", ""),
+            # Only Odoo's core is read this way: elsewhere the logger decides.
+            ("odoo.addons.sale.models", "module other: hello", "sale"),
+            ("mylib", "module other: hello", ""),
+        ):
+            self.assertEqual(helper.module_of(logger, message), module, message)
+
+    def test_python_warnings_come_from_a_file(self):
+        roots = ["/opt/odoo/addons", "/opt/odoo/odoo/addons", "/mnt/addons/", "/mnt/addons/nested"]
+        for path, module in (
+            ("/mnt/addons/sale_x/models/a.py", "sale_x"),
+            ("/mnt/addons/sale_x/__init__.py", "sale_x"),
+            ("/mnt/addons/nested/deep/a.py", "deep"),
+            ("/opt/odoo/odoo/addons/base/models/a.py", "base"),
+            ("/opt/odoo/odoo/fields.py", ""),
+            ("/mnt/addons-other/sale_x/a.py", ""),
+            ("/mnt/addons/a.py", ""),
+            ("/usr/lib/python3/site-packages/x/addons/y/a.py", ""),
+        ):
+            message = "%s:12: DeprecationWarning: old\n  File \"/mnt/addons/z/b.py\", line 3" % path
+            self.assertEqual(helper.module_of("py.warnings", message, roots), module, path)
+        self.assertEqual(helper.module_of("py.warnings", "no location", roots), "")
+
 
 class MessageCollectorTest(unittest.TestCase):
     def test_identical_records_merge(self):
@@ -514,6 +559,15 @@ class CaptureHandlerTest(unittest.TestCase):
             warnings.simplefilter("always")
             warnings.warn("old", DeprecationWarning)
         self.assertEqual(self.collector.messages()[0]["logger"], "py.warnings")
+
+    def test_modules_come_from_odoos_addons_path(self):
+        addons = types.ModuleType("odoo.addons")
+        addons.__path__ = ["/mnt/addons"]
+        with mock.patch.dict(sys.modules, {"odoo.addons": addons}):
+            self.addCleanup(setattr, self.logger, "name", self.logger.name)
+            self.logger.name = "py.warnings"
+            self.logger.warning("%s", "/mnt/addons/sale_x/a.py:1: UserWarning: x")
+        self.assertEqual(self.collector.messages()[0]["module"], "sale_x")
 
 
 class ModuleRequestProblems(unittest.TestCase):

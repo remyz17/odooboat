@@ -212,3 +212,15 @@ func TestModuleTestExitCodes(t *testing.T) {
 		t.Errorf("refusal: exit %d, stdout %q", r.code, r.stdout)
 	}
 }
+
+func TestOtherMessagesAreBounded(t *testing.T) {
+	result := okResult()
+	for i := range 12 {
+		result.Messages = append(result.Messages, app.ModuleMessage{Level: "warning", Logger: "odoo.modules.module",
+			Module: fmt.Sprintf("m%02d", i), Message: "Missing `author` key", Count: 20 - i})
+	}
+	text := renderText(t, moduleText(result), unicodeCaps)
+	if !strings.Contains(text, "other messages: m00 20, m01 19, m02 18, m03 17, m04 16, m05 15, m06 14, m07 13, 4 more modules 42\n") {
+		t.Errorf("text = %s", text)
+	}
+}

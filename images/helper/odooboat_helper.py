@@ -471,12 +471,45 @@ MODULE_METHODS = {
 }
 
 
-def module_of(logger_name):
-    """The module of a logger under odoo.addons.<name>, else ""."""
+# How Odoo's core names the module a message is about, from 16.0 to 20.0
+# (odoo/modules/*.py and ir_module.py).
+CORE_MODULE = re.compile(
+    r"^module (\w+): "
+    r"|^Module (\w+) demo data failed"
+    r"|^The module (\w+) has an incompatible version"
+    r"|^Couldn't load module (\w+)"
+    r"|^Missing `\w+` key in manifest for '(\w+)'"
+    r"|^The models .* have no access rules in module (\w+),"
+    r"|^File .* is imported twice in module (\w+) ")
+
+# What logging.captureWarnings writes: the file, the line, the category.
+WARNING_PATH = re.compile(r"^(.+?):\d+: \w+: ")
+
+
+def module_of(logger_name, message="", addons_paths=()):
+    """The module a record is about: the one Odoo's core names in message,
+    the one whose file raised a Python warning, or the one of a logger under
+    odoo.addons.<name>; else ""."""
+    if logger_name.startswith("odoo.modules.") or logger_name == "odoo.addons.base.models.ir_module":
+        match = CORE_MODULE.match(message)
+        if match:
+            return match.group(match.lastindex)
+    if logger_name == "py.warnings":
+        match = WARNING_PATH.match(message)
+        return module_of_path(match.group(1), addons_paths) if match else ""
     parts = logger_name.split(".")
     if len(parts) >= 3 and parts[0] == "odoo" and parts[1] == "addons":
         return parts[2]
     return ""
+
+
+def module_of_path(path, addons_paths):
+    """The module of addons_paths that holds the file path, else ""."""
+    inside = [path[len(root):] for root in (p.rstrip("/") + "/" for p in addons_paths) if path.startswith(root)]
+    if not inside:
+        return ""
+    name, slash, _ = min(inside, key=len).partition("/")  # of nested paths, the deepest
+    return name if slash else ""
 
 
 class MessageCollector:
@@ -501,7 +534,8 @@ class MessageCollector:
                 self._dropped.add(key)
                 self.truncated += 1
             return
-        self._kept[key] = {"level": level, "logger": logger, "module": module_of(logger),
+        addons_paths = getattr(sys.modules.get("odoo.addons"), "__path__", ())
+        self._kept[key] = {"level": level, "logger": logger, "module": module_of(logger, message, addons_paths),
                            "message": message, "traceback": traceback_text, "count": 1}
 
     def messages(self):

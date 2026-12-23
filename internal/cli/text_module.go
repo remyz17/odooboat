@@ -62,6 +62,9 @@ func (m moduleText) RenderText(p *ui.Printer) error {
 	return p.Err()
 }
 
+// otherModulesShown bounds the line that counts the other messages.
+const otherModulesShown = 8
+
 // writeOutcome writes what Odoo logged for the listed modules, a count of
 // the other messages per module, then the error and the problems.
 func writeOutcome(p *ui.Printer, listed map[string]bool, messages []app.ModuleMessage, truncated int,
@@ -85,6 +88,15 @@ func writeOutcome(p *ui.Printer, listed map[string]bool, messages []app.ModuleMe
 			}
 			return names[i] < names[j]
 		})
+		// Odoo warns about every manifest of the addons path: the modules
+		// with the most messages are enough here.
+		rest, more := 0, len(names)-otherModulesShown
+		if more > 0 {
+			for _, name := range names[otherModulesShown:] {
+				rest += others[name]
+			}
+			names = names[:otherModulesShown]
+		}
 		parts := make([]string, len(names))
 		for i, name := range names {
 			label := name
@@ -92,6 +104,9 @@ func writeOutcome(p *ui.Printer, listed map[string]bool, messages []app.ModuleMe
 				label = "(no module)"
 			}
 			parts[i] = label + " " + strconv.Itoa(others[name])
+		}
+		if more > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", map[bool]string{true: "1 more module", false: strconv.Itoa(more) + " more modules"}[more == 1], rest))
 		}
 		writeLine(p, "other messages: "+strings.Join(parts, ", "))
 	}
