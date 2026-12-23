@@ -27,6 +27,10 @@ type fakeDatabase struct {
 	owner            string
 	allowConnections bool
 	latestVersion    *string
+	// empty is a database created from template0 and not loaded yet: the
+	// only one, with the maintenance database, that a superuser session
+	// may open (ADR 0015 §1).
+	empty bool
 }
 
 func odooDatabase(latest string) *fakeDatabase {
@@ -43,6 +47,7 @@ type sqlCall struct {
 	script string
 	vars   map[string]string
 	user   string
+	role   string
 }
 
 // pgFake answers the psql scripts and filestore commands of dataset
@@ -57,6 +62,9 @@ type pgFake struct {
 	// failOn makes a psql script or a command containing it fail, after
 	// the script lines before it are applied.
 	failOn string
+	// unconverted plays a cluster of an earlier build, which has no role
+	// postgres.
+	unconverted bool
 	// testExit, when set, is the exit code of every test command, as when
 	// the check itself fails.
 	testExit int
@@ -276,6 +284,8 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		switch req.Cmd[i] {
 		case "-d":
 			call.db = req.Cmd[i+1]
+		case "-U":
+			call.role = req.Cmd[i+1]
 		case "-v":
 			if k, v, ok := strings.Cut(req.Cmd[i+1], "="); ok && k != "ON_ERROR_STOP" {
 				call.vars[k] = v
@@ -291,8 +301,14 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		p.onScript(call.script)
 	}
 
+	if p.unconverted && call.role == envspec.SuperUser {
+		return "psql: error: connection to server on socket \"/var/run/postgresql/.s.PGSQL.5432\" failed: FATAL:  role \"postgres\" does not exist\n", 2
+	}
 	if call.db != maintenanceDatabase {
 		d, ok := p.dbs[call.db]
+		if ok && !d.empty && call.role == envspec.SuperUser {
+			return "psql: error: superuser session in dataset \"" + call.db + "\"\n", 2
+		}
 		if !ok || !d.allowConnections {
 			return "psql: error: FATAL: database \"" + call.db + "\" does not exist or does not allow connections\n", 2
 		}
@@ -330,7 +346,7 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		}
 	}
 	if strings.Contains(script, "TEMPLATE template0") {
-		p.dbs[name] = &fakeDatabase{owner: call.vars["role"], allowConnections: true}
+		p.dbs[name] = &fakeDatabase{owner: call.vars["role"], allowConnections: true, empty: true}
 	} else if strings.Contains(script, "TEMPLATE") {
 		source, target := call.vars["source"], call.vars["target"]
 		src, ok := p.dbs[source]
@@ -1025,6 +1041,7 @@ func (p *pgFake) load(db, body string) (string, int) {
 		return "psql:<stdin>:12: ERROR:  injected\n", 3
 	}
 	if d, ok := p.dbs[db]; ok {
+		d.empty = false
 		switch p.restoredVersion {
 		case "none":
 		case "":
@@ -1034,4 +1051,25 @@ func (p *pgFake) load(db, body string) (string, int) {
 		}
 	}
 	return "", 0
+}
+
+func TestRoleFor(t *testing.T) {
+	for db, want := range map[string]string{"postgres": "postgres", "prod": "odoo", "ob-restore-1": "odoo", "odooboat_template": "odoo"} {
+		if got := roleFor(db); got != want {
+			t.Errorf("roleFor(%q) = %q, want %q", db, got, want)
+		}
+	}
+}
+
+// Every command starts in the maintenance database, so a cluster of an
+// earlier build is recognised there.
+func TestUnconvertedCluster(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")}).unconverted = true
+	_, err := f.list()
+	if !errors.Is(err, ErrIncompatibleData) || errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "was made by an earlier odooboat") ||
+		Hint(err) != "use the odooboat build that made it, or convert the cluster (ADR 0015 §6)" {
+		t.Fatalf("err = %v (hint %q)", err, Hint(err))
+	}
 }

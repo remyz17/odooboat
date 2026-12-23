@@ -242,7 +242,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 
 	// Only when the backup has it: its presence changes how Odoo searches.
 	if slices.Contains(extensions, archive.Extension{Name: "unaccent", Schema: "public"}) {
-		if _, err := b.runSQL(ctx, pg, tmp, prepareUnaccentScript, nil); err != nil {
+		if _, err := b.runSQLAs(ctx, pg, envspec.SuperUser, tmp, prepareUnaccentScript, nil); err != nil {
 			return fail(err)
 		}
 	}
