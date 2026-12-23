@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -121,37 +122,85 @@ func waitExited(ctx context.Context, containers runtime.ContainerStore, id strin
 	}
 }
 
-// removeLeftoverJobs removes the job containers of this environment: under
-// the lock, any found is a leftover of a run that died (ADR 0013 §3).
-func removeLeftoverJobs(ctx context.Context, containers runtime.ContainerStore, workspaceID, environmentID string, t *tracker) ([]ResourceReport, error) {
+// leftoverJob is the job container of a run that died: under the lock, no
+// other run owns it (ADR 0013 §3).
+type leftoverJob struct {
+	info runtime.ContainerInfo
+	// database is where the job may have left transient module states;
+	// empty for one the server does not serve, or an older odooboat's job.
+	database string
+}
+
+// stopLeftoverJobs stops the job containers of this environment. They keep
+// the name of their database until settle removes them.
+func stopLeftoverJobs(ctx context.Context, containers runtime.ContainerStore, workspaceID, environmentID string) ([]leftoverJob, error) {
 	listed, err := containers.ListContainers(ctx, runtime.LabelFilter{
 		runtime.LabelWorkspace: workspaceID, runtime.LabelEnvironment: environmentID, runtime.LabelRole: string(runtime.RoleJob)})
 	if err != nil {
 		return nil, err
 	}
-	var removed []ResourceReport
+	var jobs []leftoverJob
 	for _, c := range listed {
 		claim := runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels)
 		if claim.State != runtime.ClaimValid || claim.Ownership.WorkspaceID != workspaceID ||
 			claim.Ownership.EnvironmentID != environmentID || claim.Ownership.Role != runtime.RoleJob {
 			continue
 		}
-		run := t.start("", StepRemove, resourceSubject(runtime.ResourceContainer, c.Name, runtime.RoleJob))
-		err := error(nil)
 		if c.State == runtime.ContainerRunning {
-			err = ignoreNotFound(containers.StopContainer(ctx, c.ID, jobStopGrace))
+			if err := ignoreNotFound(containers.StopContainer(ctx, c.ID, jobStopGrace)); err != nil {
+				return nil, err
+			}
 		}
+		jobs = append(jobs, leftoverJob{info: c, database: claim.Ownership.Database})
+	}
+	return jobs, nil
+}
+
+// settleLeftoverJobs resets the module states stopped jobs left transient,
+// which the next start of odoo would act on, then removes the jobs (ADR
+// 0013 A3.1). A job whose reset failed stays: only it names the database.
+func (b boundEnvironment) settleLeftoverJobs(ctx context.Context, pg runtime.ContainerInfo, jobs []leftoverJob, t *tracker,
+	warnings *[]string) ([]ResourceReport, error) {
+	var removed []ResourceReport
+	for _, job := range jobs {
+		run := t.start("", StepRemove, resourceSubject(runtime.ResourceContainer, job.info.Name, runtime.RoleJob))
+		err := b.resetAfterJob(ctx, pg, job.database, warnings)
 		if err == nil {
-			err = ignoreNotFound(containers.RemoveContainer(ctx, c.ID))
+			err = ignoreNotFound(b.containers.RemoveContainer(ctx, job.info.ID))
 		}
 		run.finish(ctx, err)
 		if err != nil {
 			return removed, err
 		}
-		removed = append(removed, ResourceReport{Kind: runtime.ResourceContainer, Role: runtime.RoleJob, Name: c.Name,
+		removed = append(removed, ResourceReport{Kind: runtime.ResourceContainer, Role: runtime.RoleJob, Name: job.info.Name,
 			Action: ActionOf(StepRemove, OutcomeDone)})
 	}
 	return removed, nil
+}
+
+// resetAfterJob resets the transient module states of db, unless it is
+// empty, or was dropped or closed since.
+func (b boundEnvironment) resetAfterJob(ctx context.Context, pg runtime.ContainerInfo, db string, warnings *[]string) error {
+	if db == "" {
+		return nil
+	}
+	dbs, err := b.listDatabases(ctx, pg)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(dbs, func(d databaseInfo) bool { return d.Name == db && d.AllowConnections }) {
+		return nil
+	}
+	states, err := b.moduleStates(ctx, pg, db, nil)
+	if err != nil {
+		return err
+	}
+	var reset []string
+	_, err = b.resetTransient(ctx, pg, db, states, &reset)
+	for _, w := range reset {
+		*warnings = append(*warnings, fmt.Sprintf("database %q: %s", db, w))
+	}
+	return err
 }
 
 // requireHelperCommand refuses an image built before the helper had
@@ -180,10 +229,12 @@ type jobEnvironment struct {
 	in       lifecycleInputs
 	stores   lifecycleEngine
 	pg, odoo runtime.ContainerInfo
+	// warnings tell what the runs that died left.
+	warnings []string
 }
 
-// openJobEnvironment checks what the job of a helper command needs, and
-// removes the jobs of runs that died.
+// openJobEnvironment checks what the job of a helper command needs, then
+// settles the jobs of runs that died.
 func (s WorkspaceService) openJobEnvironment(ctx context.Context, env LockedEnvironment, command string, t *tracker) (jobEnvironment, error) {
 	je := jobEnvironment{env: env}
 	var err error
@@ -203,16 +254,22 @@ func (s WorkspaceService) openJobEnvironment(ctx context.Context, env LockedEnvi
 	if je.b, err = boundFromLocked(env); err != nil {
 		return je, err
 	}
-	if _, err = removeLeftoverJobs(ctx, je.stores.containers, env.WorkspaceID, env.Binding.ID, t); err != nil {
-		return je, err
-	}
 	if je.pg, err = je.b.running(ctx, runtime.RolePostgres); err != nil {
 		return je, err
 	}
 	if je.odoo, err = je.b.running(ctx, runtime.RoleOdoo); err != nil {
 		return je, err
 	}
-	return je, je.b.requireHelperCommand(ctx, je.odoo, command)
+	if err = je.b.requireHelperCommand(ctx, je.odoo, command); err != nil {
+		return je, err
+	}
+	// Last: a refusal leaves a killed job to up, which needs it.
+	jobs, err := stopLeftoverJobs(ctx, je.stores.containers, env.WorkspaceID, env.Binding.ID)
+	if err != nil {
+		return je, err
+	}
+	_, err = je.b.settleLeftoverJobs(ctx, je.pg, jobs, t, &je.warnings)
+	return je, err
 }
 
 // desiredFor derives what the environment's containers should be. A job
@@ -237,13 +294,14 @@ func (s WorkspaceService) desiredFor(je jobEnvironment) (envspec.Desired, error)
 	return desired, nil
 }
 
-// jobFor derives from desired the job that runs command on request.
-func (je jobEnvironment) jobFor(desired envspec.Desired, command string, request any) (envspec.Container, error) {
+// jobFor derives from desired the job that runs command on request; db is
+// the database it works on when the server serves it, else empty.
+func (je jobEnvironment) jobFor(desired envspec.Desired, command, db string, request any) (envspec.Container, error) {
 	content, err := json.Marshal(request)
 	if err != nil {
 		return envspec.Container{}, err
 	}
-	return desired.Job(command, je.env.OperationID, content)
+	return desired.Job(command, je.env.OperationID, db, content)
 }
 
 // restartTimeout bounds starting odoo again after an interruption.

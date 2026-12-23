@@ -29,6 +29,7 @@ const (
 	LabelSpec               = LabelPrefix + "spec"
 	LabelRequires           = LabelPrefix + "requires"
 	LabelPostgresMajor      = LabelPrefix + "data.postgres-major"
+	LabelDatabase           = LabelPrefix + "data.database"
 	LabelDisplayProject     = LabelPrefix + "display.project"
 	LabelDisplayEnvironment = LabelPrefix + "display.environment"
 	LabelCreatedBy          = LabelPrefix + "created-by"
@@ -94,7 +95,10 @@ type Ownership struct {
 	Requires []string
 	// PostgresMajor is a known fact; zero means the fact is unknown, never a
 	// default (ADR 0005 A2.4).
-	PostgresMajor      int
+	PostgresMajor int
+	// Database is the database a job container works on, which outlives the
+	// process that ran it; empty means unknown, or not one the server serves.
+	Database           string
 	DisplayProject     string
 	DisplayEnvironment string
 	CreatedBy          string
@@ -138,7 +142,7 @@ const maxDisplayLength = 128
 
 var knownLabels = []string{
 	LabelSchema, LabelScope, LabelWorkspace, LabelEnvironment, LabelRole, LabelOperation,
-	LabelSpec, LabelRequires, LabelPostgresMajor, LabelDisplayProject, LabelDisplayEnvironment, LabelCreatedBy,
+	LabelSpec, LabelRequires, LabelPostgresMajor, LabelDatabase, LabelDisplayProject, LabelDisplayEnvironment, LabelCreatedBy,
 }
 
 // Labels validates the ownership for a resource type and encodes it. A binary
@@ -174,6 +178,9 @@ func (o Ownership) Labels(t ResourceType) (map[string]string, error) {
 	}
 	if o.PostgresMajor != 0 {
 		labels[LabelPostgresMajor] = strconv.Itoa(o.PostgresMajor)
+	}
+	if o.Database != "" {
+		labels[LabelDatabase] = o.Database
 	}
 	return labels, nil
 }
@@ -217,6 +224,9 @@ func (o Ownership) Validate(t ResourceType) error {
 	wantsMajor := t == ResourceVolume && o.Role == RolePostgresData
 	if wantsMajor != (o.PostgresMajor != 0) || o.PostgresMajor < 0 {
 		return invalid(LabelPostgresMajor, "is required on, and only on, a postgres-data volume")
+	}
+	if o.Database != "" && (t != ResourceContainer || o.Role != RoleJob) {
+		return invalid(LabelDatabase, "is only valid on a job container")
 	}
 	if err := validDisplay(LabelDisplayProject, o.DisplayProject); err != nil {
 		return err
@@ -263,6 +273,7 @@ func DecodeOwnership(t ResourceType, labels map[string]string) Claim {
 		DisplayProject:     labels[LabelDisplayProject],
 		DisplayEnvironment: labels[LabelDisplayEnvironment],
 		CreatedBy:          labels[LabelCreatedBy],
+		Database:           labels[LabelDatabase],
 	}
 	for key, value := range labels {
 		if !strings.HasPrefix(key, LabelPrefix) || slices.Contains(knownLabels, key) {
@@ -293,7 +304,7 @@ func DecodeOwnership(t ResourceType, labels map[string]string) Claim {
 		o.Requires = strings.Split(raw, ",")
 	}
 	// Present but empty values would otherwise decode as absent.
-	for _, key := range []string{LabelEnvironment, LabelSpec, LabelDisplayEnvironment} {
+	for _, key := range []string{LabelEnvironment, LabelSpec, LabelDatabase, LabelDisplayEnvironment} {
 		if value, ok := labels[key]; ok && value == "" {
 			return malformed(schema, invalid(key, "is present but empty"))
 		}

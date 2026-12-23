@@ -230,6 +230,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if err != nil {
 		return err
 	}
+	result.Warnings = append(result.Warnings, je.warnings...)
 	b, pg, odoo := je.b, je.pg, je.odoo
 	db, err := b.moduleDatabase(ctx, pg, req.Database, req.Reporter, false)
 	if err != nil {
@@ -284,7 +285,7 @@ func (s WorkspaceService) modules(ctx context.Context, env LockedEnvironment, ac
 	if err != nil {
 		return err
 	}
-	job, err := je.jobFor(desired, "module", helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
+	job, err := je.jobFor(desired, "module", db, helperModuleRequest{Protocol: helperProtocol, Action: action, Database: db,
 		Modules: pending, Confirmed: confirmed})
 	if err != nil {
 		return err

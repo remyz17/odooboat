@@ -175,3 +175,164 @@ func TestRunJobStartFailsStopsTheJob(t *testing.T) {
 		t.Errorf("calls = %v", f.engine.calls)
 	}
 }
+
+// killedJob leaves what a killed `module update sale -d db` leaves: odoo
+// stopped, the job container, and sale in a transient state.
+func (f *moduleFixture) killedJob(db string) string {
+	f.t.Helper()
+	odoo := f.engine.containers[f.odooName()]
+	odoo.State = runtime.ContainerExited
+	claim := runtime.DecodeOwnership(runtime.ResourceContainer, odoo.Labels).Ownership
+	name, err := runtime.JobName("demo", "default", claim.EnvironmentID, testJobOperation)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	labels := jobLabels(f.t, claim.WorkspaceID, claim.EnvironmentID)
+	if db != "" {
+		labels[runtime.LabelDatabase] = db
+	}
+	f.engine.containers[name] = &runtime.ContainerInfo{ID: "killed", Name: name, ImageID: odoo.ImageID, Labels: labels,
+		State: runtime.ContainerRunning}
+	f.pg.modules["sale"].state = "to upgrade"
+	f.engine.calls = nil
+	return name
+}
+
+// The server would resume the operation: the states are reset between the
+// stop of the job and the start of odoo, on the job's database only.
+func TestUpResetsTheStatesOfAKilledJob(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.dbs["other"] = odooDatabase("18.0.1.3")
+	job, odoo := f.killedJob("demo"), f.odooName()
+	f.pg.calls = nil
+	result := f.mustUp()
+	want := []string{"stop " + job, "sql reset", "remove " + job, "start " + odoo}
+	if !slices.Equal(f.engine.calls, want) {
+		t.Fatalf("calls = %v, want %v", f.engine.calls, want)
+	}
+	if f.pg.modules["sale"].state != "installed" || len(f.pg.scriptsTo("other")) != 0 {
+		t.Errorf("sale is %s, scripts to other: %d", f.pg.modules["sale"].state, len(f.pg.scriptsTo("other")))
+	}
+	if len(result.Warnings) == 0 || !slices.ContainsFunc(result.Warnings, func(w string) bool {
+		return strings.Contains(w, `database "demo"`) && strings.Contains(w, "module sale")
+	}) {
+		t.Errorf("warnings = %q", result.Warnings)
+	}
+	for _, w := range result.Warnings {
+		if strings.Contains(w, job) {
+			t.Errorf("the job is reported as stale: %q", w)
+		}
+	}
+}
+
+// The label is the only trace of the operation: an up that fails before
+// the reset keeps the container, and the next one does the reset.
+func TestUpKeepsAKilledJobUntilTheReset(t *testing.T) {
+	f := newModuleFixture(t)
+	job := f.killedJob("demo")
+	f.pg.failStates = true
+	if _, err := f.up(false); !errors.Is(err, ErrDatabase) {
+		t.Fatalf("err = %v", err)
+	}
+	if c := f.engine.containers[job]; c == nil || c.State == runtime.ContainerRunning {
+		t.Fatalf("job = %+v", c)
+	}
+	if f.engine.containers[f.odooName()].State == runtime.ContainerRunning {
+		t.Error("odoo started before the reset")
+	}
+	f.pg.failStates = false
+	f.mustUp()
+	if _, ok := f.engine.containers[job]; ok || f.pg.modules["sale"].state != "installed" {
+		t.Errorf("job left %v, sale is %s", ok, f.pg.modules["sale"].state)
+	}
+}
+
+func TestUpAfterAKilledJobOfADroppedDatabase(t *testing.T) {
+	f := newModuleFixture(t)
+	job := f.killedJob("gone")
+	f.mustUp()
+	if _, ok := f.engine.containers[job]; ok || slices.Contains(f.engine.calls, "sql reset") {
+		t.Errorf("job left %v, calls = %v", ok, f.engine.calls)
+	}
+}
+
+func TestModuleOperationsLabelTheirDatabase(t *testing.T) {
+	f := newModuleFixture(t)
+	run := f.engine.jobRun
+	var label string
+	f.engine.jobRun = func(spec runtime.ContainerSpec, files map[string][]byte) (string, string, int) {
+		label = spec.Labels[runtime.LabelDatabase]
+		return run(spec, files)
+	}
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale"); err != nil || label != "demo" {
+		t.Fatalf("label = %q, err = %v", label, err)
+	}
+}
+
+// Without odoo running the operation is refused, and must leave the trace
+// up needs.
+func TestModuleRefusedKeepsAKilledJob(t *testing.T) {
+	f := newModuleFixture(t)
+	job := f.killedJob("demo")
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale"); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, ok := f.engine.containers[job]; !ok || len(f.engine.calls) != 0 {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+func TestModuleSettlesAKilledJobOfAnotherDatabase(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.dbs["other"] = odooDatabase("18.0.1.3")
+	job := f.killedJob("other")
+	f.engine.containers[f.odooName()].State = runtime.ContainerRunning // started by hand
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"stop " + job, "sql reset", "remove " + job}; !slices.Equal(f.engine.calls[:3], want) {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], `database "other"`) {
+		t.Errorf("warnings = %q", result.Warnings)
+	}
+}
+
+func (f *moduleFixture) down() DownResult {
+	f.t.Helper()
+	result, err := f.service.Down(context.Background(), DownRequest{Selector: f.selector, Wait: WaitOptions{Policy: WaitFailFast}})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return result
+}
+
+// down removes the container that names the database, so it does the reset.
+func TestDownResetsTheStatesOfAKilledJob(t *testing.T) {
+	f := newModuleFixture(t)
+	job := f.killedJob("demo")
+	result := f.down()
+	stop, reset := slices.Index(f.engine.calls, "stop "+job), slices.Index(f.engine.calls, "sql reset")
+	if stop < 0 || reset < stop || f.pg.modules["sale"].state != "installed" {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "module sale") || len(f.engine.containers) != 0 {
+		t.Errorf("warnings = %q, containers = %v", result.Warnings, f.engine.containers)
+	}
+}
+
+// Without PostgreSQL the reset is impossible: down goes on and says so.
+func TestDownWithoutPostgresWarnsAboutAKilledJob(t *testing.T) {
+	f := newModuleFixture(t)
+	f.killedJob("demo")
+	for _, c := range f.engine.containers {
+		if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RolePostgres {
+			c.State = runtime.ContainerExited
+		}
+	}
+	result := f.down()
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], `database "demo"`) || len(f.engine.containers) != 0 {
+		t.Errorf("warnings = %q, containers = %v", result.Warnings, f.engine.containers)
+	}
+}

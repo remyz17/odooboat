@@ -155,6 +155,7 @@ func (s WorkspaceService) ModuleTest(ctx context.Context, req ModuleTestRequest)
 		if err != nil {
 			return err
 		}
+		result.Warnings = append(result.Warnings, je.warnings...)
 		if err := je.b.removeLeftoverThrowaways(ctx, je.pg, je.odoo, t); err != nil {
 			return err
 		}
@@ -199,7 +200,7 @@ func (s WorkspaceService) testThrowaway(ctx context.Context, je jobEnvironment, 
 	// installed automatically with it.
 	installed, runErr := b.installedModules(ctx, pg, db, modules)
 	if runErr == nil {
-		job, runErr = je.jobFor(desired, "test", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
+		job, runErr = je.jobFor(desired, "test", "", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
 			Update: installed, Tags: req.Tags})
 	}
 	if runErr == nil {
@@ -318,7 +319,7 @@ func (s WorkspaceService) testExisting(ctx context.Context, je jobEnvironment, m
 	if err != nil {
 		return err
 	}
-	job, err := je.jobFor(desired, "test", helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
+	job, err := je.jobFor(desired, "test", db, helperTestRequest{Protocol: helperProtocol, Database: db, Modules: modules,
 		Update: modules, Tags: req.Tags})
 	if err != nil {
 		return err

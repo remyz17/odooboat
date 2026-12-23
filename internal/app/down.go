@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 
@@ -28,6 +29,7 @@ type DownResult struct {
 	Kept []ResourceReport `yaml:"kept" json:"kept"`
 	// Skipped lists resources down refused to touch, with the reason.
 	Skipped     []ResourceReport           `yaml:"skipped" json:"skipped"`
+	Warnings    []string                   `yaml:"warnings" json:"warnings"`
 	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
 }
 
@@ -67,6 +69,8 @@ func (s WorkspaceService) Down(ctx context.Context, req DownRequest) (DownResult
 		type target struct {
 			info runtime.ContainerInfo
 			role runtime.Role
+			// database is set on the job of a killed module operation.
+			database string
 		}
 		var targets []target
 		for _, c := range containers {
@@ -75,7 +79,7 @@ func (s WorkspaceService) Down(ctx context.Context, req DownRequest) (DownResult
 				result.Skipped = append(result.Skipped, ResourceReport{Kind: runtime.ResourceContainer, Role: role, Name: c.Name, Reason: reason})
 				continue
 			}
-			targets = append(targets, target{c, role})
+			targets = append(targets, target{c, role, runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Database})
 		}
 		sort.SliceStable(targets, func(i, j int) bool { return stopOrder[targets[i].role] < stopOrder[targets[j].role] })
 		for _, t := range targets {
@@ -87,6 +91,15 @@ func (s WorkspaceService) Down(ctx context.Context, req DownRequest) (DownResult
 			var err error
 			if t.info.State == runtime.ContainerRunning {
 				err = ignoreNotFound(stores.containers.StopContainer(ctx, t.info.ID, grace))
+			}
+			if err == nil && t.database != "" {
+				// The next up will not know the database: reset it now. down
+				// must still end when PostgreSQL cannot answer.
+				if resetErr := resetBeforeDown(ctx, env, t.database, &result.Warnings); resetErr != nil && ctx.Err() == nil {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("database %q: a module operation was killed and its module states "+
+						"could not be reset, so Odoo may finish the operation at its next start: %v", t.database, resetErr))
+				}
+				err = ctx.Err()
 			}
 			if err == nil {
 				err = ignoreNotFound(stores.containers.RemoveContainer(ctx, t.info.ID))
@@ -130,6 +143,19 @@ func (s WorkspaceService) Down(ctx context.Context, req DownRequest) (DownResult
 		return nil
 	})
 	return result, err
+}
+
+// resetBeforeDown resets the module states a killed job left in db.
+func resetBeforeDown(ctx context.Context, env LockedEnvironment, db string, warnings *[]string) error {
+	b, err := boundFromLocked(env)
+	if err != nil {
+		return err
+	}
+	pg, err := b.running(ctx, runtime.RolePostgres)
+	if err != nil {
+		return err
+	}
+	return b.resetAfterJob(ctx, pg, db, warnings)
 }
 
 // ignoreNotFound treats a resource that is already gone as removed.
