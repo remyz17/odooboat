@@ -89,7 +89,7 @@ func TestOdooZipWriterRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if n, err := WriteOdooZipFilestoreTar(&out, z.Filestore()); err != nil || n != 1 {
+	if n, err := WriteOdooZipFilestoreTar(&out, z.Filestore(), func(int64) {}, io.Discard); err != nil || n != 1 {
 		t.Fatalf("n = %d, err = %v", n, err)
 	}
 	if _, content := readTar(t, out.Bytes()); content["aa/x"] != "1" {

@@ -55,10 +55,14 @@ func sources(t *testing.T, top string) map[Format]string {
 func TestWriteFilestoreTar(t *testing.T) {
 	for format, path := range sources(t, "myfs/") {
 		t.Run(string(format), func(t *testing.T) {
-			var out bytes.Buffer
-			n, err := WriteFilestoreTar(&out, format, path)
+			var out, content bytes.Buffer
+			var expected int64
+			n, err := WriteFilestoreTar(&out, format, path, func(size int64) { expected = size }, &content)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if expected != 5 || content.String() != "hello" {
+				t.Errorf("expected %d bytes, content %q", expected, content.String())
 			}
 			names, files := readTar(t, out.Bytes())
 			if n != 1 || files["aa/aaf4c6"] != "hello" {
@@ -76,7 +80,7 @@ func TestWriteFilestoreTar(t *testing.T) {
 func TestWriteFilestoreTarShardRoot(t *testing.T) {
 	for format, path := range sources(t, "") {
 		var out bytes.Buffer
-		if _, err := WriteFilestoreTar(&out, format, path); err != nil {
+		if _, err := WriteFilestoreTar(&out, format, path, func(int64) {}, io.Discard); err != nil {
 			t.Fatal(err)
 		}
 		if _, files := readTar(t, out.Bytes()); files["aa/aaf4c6"] != "hello" {
@@ -139,7 +143,7 @@ func TestUnsafeEntries(t *testing.T) {
 		if !errors.Is(err, ErrUnsafeEntry) || !strings.Contains(err.Error(), tc.name) {
 			t.Errorf("check %s %q: %v", tc.format, tc.name, err)
 		}
-		_, err = WriteFilestoreTar(io.Discard, tc.format, tc.path)
+		_, err = WriteFilestoreTar(io.Discard, tc.format, tc.path, func(int64) {}, io.Discard)
 		if !errors.Is(err, ErrUnsafeEntry) {
 			t.Errorf("write %s %q: %v", tc.format, tc.name, err)
 		}
@@ -166,7 +170,7 @@ func TestWriteOdooZipFilestoreTar(t *testing.T) {
 	}
 	defer z.Close()
 	var out bytes.Buffer
-	n, err := WriteOdooZipFilestoreTar(&out, z.Filestore())
+	n, err := WriteOdooZipFilestoreTar(&out, z.Filestore(), func(int64) {}, io.Discard)
 	if err != nil || n != 1 {
 		t.Fatalf("n = %d, err = %v", n, err)
 	}
@@ -181,7 +185,7 @@ func TestWriteOdooZipFilestoreTar(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer zb.Close()
-	if _, err := WriteOdooZipFilestoreTar(io.Discard, zb.Filestore()); !errors.Is(err, ErrUnsafeEntry) {
+	if _, err := WriteOdooZipFilestoreTar(io.Discard, zb.Filestore(), func(int64) {}, io.Discard); !errors.Is(err, ErrUnsafeEntry) {
 		t.Fatalf("err = %v", err)
 	}
 	if err := CheckOdooZipFilestore(zb.Filestore()); !errors.Is(err, ErrUnsafeEntry) {
@@ -197,7 +201,7 @@ func TestSymlinkedFilestoreRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	n, err := WriteFilestoreTar(&out, Dir, link)
+	n, err := WriteFilestoreTar(&out, Dir, link, func(int64) {}, io.Discard)
 	if err != nil || n != 1 {
 		t.Fatalf("n = %d, err = %v", n, err)
 	}
@@ -214,7 +218,7 @@ func TestJunkIsSkipped(t *testing.T) {
 	writeFile(t, filepath.Join(d, ".DS_Store"), []byte("junk"))
 	for format, path := range map[Format]string{Zip: z, Dir: d} {
 		var out bytes.Buffer
-		n, err := WriteFilestoreTar(&out, format, path)
+		n, err := WriteFilestoreTar(&out, format, path, func(int64) {}, io.Discard)
 		if err != nil || n != 1 {
 			t.Fatalf("%s: n = %d, err = %v", format, n, err)
 		}
@@ -237,7 +241,7 @@ func TestNotAnOdooFilestore(t *testing.T) {
 	if err := CheckFilestore(Zip, z); !errors.Is(err, ErrNotFilestore) || !strings.Contains(err.Error(), "mydb") {
 		t.Fatalf("check: %v", err)
 	}
-	if _, err := WriteFilestoreTar(io.Discard, Zip, z); !errors.Is(err, ErrNotFilestore) {
+	if _, err := WriteFilestoreTar(io.Discard, Zip, z, func(int64) {}, io.Discard); !errors.Is(err, ErrNotFilestore) {
 		t.Fatalf("write: %v", err)
 	}
 	// Odoo's own checklist directory is allowed beside the shards.
@@ -262,7 +266,7 @@ func TestDotSlashTar(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if n, err := WriteFilestoreTar(&out, TarGz, path); err != nil || n != 1 {
+	if n, err := WriteFilestoreTar(&out, TarGz, path, func(int64) {}, io.Discard); err != nil || n != 1 {
 		t.Fatalf("n = %d, err = %v", n, err)
 	}
 }

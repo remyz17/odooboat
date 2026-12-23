@@ -58,7 +58,7 @@ func TestExportDatabase(t *testing.T) {
 			t.Errorf("dump = %q", dump)
 		}
 		var out bytes.Buffer
-		if n, err := archive.WriteOdooZipFilestoreTar(&out, z.Filestore()); err != nil || n != 1 {
+		if n, err := archive.WriteOdooZipFilestoreTar(&out, z.Filestore(), func(int64) {}, io.Discard); err != nil || n != 1 {
 			t.Errorf("filestore round trip: %d, %v", n, err)
 		}
 		if result.Files != 1 || result.Series != "18.0" || result.Size <= 0 || result.File != file {

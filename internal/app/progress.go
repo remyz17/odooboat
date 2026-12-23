@@ -52,6 +52,15 @@ const (
 	// a job container (ADR 0013 §7).
 	StepStop StepKind = "stop"
 	StepJob  StepKind = "job"
+	// StepExport writes a dataset to a file. The others are phases of an
+	// operation on a dataset: loading a backup, dumping or copying a part,
+	// adapting the copy, making it visible (ADR 0011 A2).
+	StepExport  StepKind = "export"
+	StepLoad    StepKind = "load"
+	StepDump    StepKind = "dump"
+	StepCopy    StepKind = "copy"
+	StepAdapt   StepKind = "adapt"
+	StepPublish StepKind = "publish"
 )
 
 // Outcome is how a step finished. Interrupted is reported when the

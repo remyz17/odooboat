@@ -246,6 +246,16 @@ func (o *OdooZipFile) DumpSQL() (io.ReadCloser, error) {
 	return nil, fmt.Errorf("%w: the zip has no dump.sql", ErrUnsupported)
 }
 
+// DumpSize is the size of dump.sql as the zip announces it, 0 without one.
+func (o *OdooZipFile) DumpSize() int64 {
+	for _, f := range o.z.File {
+		if f.Name == "dump.sql" {
+			return int64(f.UncompressedSize64)
+		}
+	}
+	return 0
+}
+
 // Filestore lists the entries under filestore/, in archive order.
 func (o *OdooZipFile) Filestore() []*zip.File {
 	var out []*zip.File

@@ -60,7 +60,7 @@ func (b boundEnvironment) dropThrowaway(ctx context.Context, pg, odoo runtime.Co
 	defer cancel()
 	parts, err := b.datasetParts(ctx, pg, odoo, name)
 	if err == nil {
-		_, err = b.dropDataset(ctx, pg, odoo, name, parts, t)
+		_, err = b.dropDataset(ctx, pg, odoo, name, parts, t, "")
 	}
 	if err != nil {
 		return WithHint(fmt.Errorf("removing the throwaway database %q: %w", name, err), "run odooboat db drop "+name)
@@ -95,7 +95,7 @@ func (b boundEnvironment) removeLeftoverThrowaways(ctx context.Context, pg, odoo
 		if err != nil {
 			return err
 		}
-		if _, err := b.dropDataset(ctx, pg, odoo, d.Name, parts, t); err != nil {
+		if _, err := b.dropDataset(ctx, pg, odoo, d.Name, parts, t, ""); err != nil {
 			return err
 		}
 	}
