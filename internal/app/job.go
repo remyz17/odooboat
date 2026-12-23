@@ -14,8 +14,12 @@ import (
 	"github.com/remyz17/odooboat/internal/runtime"
 )
 
-// ErrModule: a module operation was refused or failed (ADR 0013 §6).
-var ErrModule = errors.New("module operation failed")
+// ErrModule: a module operation failed; ErrModuleRefused: it was refused
+// before any module changed (ADR 0013 §6, A3.2).
+var (
+	ErrModule        = errors.New("module operation failed")
+	ErrModuleRefused = errors.New("module operation refused")
+)
 
 const (
 	// jobStopGrace bounds the stop of a job: the helper installs no SIGTERM
@@ -195,8 +199,9 @@ func (b boundEnvironment) resetAfterJob(ctx context.Context, pg runtime.Containe
 	if err != nil {
 		return err
 	}
+	_, transient := afterReset(states)
 	var reset []string
-	_, err = b.resetTransient(ctx, pg, db, states, &reset)
+	err = b.resetTransient(ctx, pg, db, transient, &reset)
 	for _, w := range reset {
 		*warnings = append(*warnings, fmt.Sprintf("database %q: %s", db, w))
 	}

@@ -48,7 +48,7 @@ func (p *pgFake) moduleSQL(call sqlCall) (string, int, bool) {
 		for changed := true; changed; {
 			changed = false
 			for name, m := range p.modules {
-				if found[name] || slices.Contains(wanted, name) || m.state == "uninstalled" || m.state == "uninstallable" || m.state == "to remove" {
+				if found[name] || slices.Contains(wanted, name) || m.state == "uninstalled" || m.state == "uninstallable" || m.state == "to install" {
 					continue
 				}
 				for _, dep := range m.depends {
@@ -230,7 +230,7 @@ func TestModuleUpdateNotInstalled(t *testing.T) {
 	f := newModuleFixture(t)
 	f.engine.calls = nil
 	_, err := f.run(context.Background(), ModuleActionUpdate, "demo", "crm")
-	if !errors.Is(err, ErrModule) || !strings.Contains(Hint(err), "odooboat module install crm") {
+	if !errors.Is(err, ErrModuleRefused) || !strings.Contains(Hint(err), "odooboat module install crm") {
 		t.Fatalf("err = %v, hint %q", err, Hint(err))
 	}
 	if len(f.engine.calls) != 0 || len(f.requests) != 0 {
@@ -427,7 +427,7 @@ func TestModuleDedupe(t *testing.T) {
 func TestModuleInvalidNames(t *testing.T) {
 	f := newModuleFixture(t)
 	for _, modules := range [][]string{nil, {"Sale"}, {"sale-x"}} {
-		if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", modules...); !errors.Is(err, ErrModule) {
+		if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", modules...); !errors.Is(err, ErrModuleRefused) {
 			t.Errorf("%v: err = %v", modules, err)
 		}
 	}
@@ -518,7 +518,7 @@ func TestModuleUninstallBase(t *testing.T) {
 	calls := len(f.pg.calls)
 	_, err := f.service.ModuleUninstall(context.Background(), ModuleRequest{Selector: f.selector, Modules: []string{"sale", "base"},
 		Wait: WaitOptions{Policy: WaitFailFast}, Reporter: r, Confirm: func(context.Context, string) (bool, error) { return true, nil }})
-	if !errors.Is(err, ErrModule) || !strings.Contains(err.Error(), "base cannot be uninstalled") {
+	if !errors.Is(err, ErrModuleRefused) || !strings.Contains(err.Error(), "base cannot be uninstalled") {
 		t.Fatalf("err = %v", err)
 	}
 	if len(f.pg.calls) != calls || len(r.all()) != 0 {
@@ -562,5 +562,86 @@ func TestModuleHelperDiedResetsStates(t *testing.T) {
 	if len(result.Modules) != 1 || result.Modules[0].Name != "sale" || result.Modules[0].After != "installed" ||
 		result.Modules[0].Outcome != "failed" {
 		t.Errorf("modules = %+v", result.Modules)
+	}
+}
+
+func TestModuleUninstallConfigDriftBeforeTheQuestion(t *testing.T) {
+	f := newModuleFixture(t)
+	f.rewrite("    options:\n      limit_time_real: \"240\"\n")
+	asked := false
+	_, err := f.uninstall(func(context.Context, string) (bool, error) { asked = true; return true, nil }, "sale")
+	if !errors.Is(err, ErrConflict) || asked {
+		t.Fatalf("err = %v, asked %v", err, asked)
+	}
+}
+
+func TestModuleUninstallUnknown(t *testing.T) {
+	f := newModuleFixture(t)
+	f.engine.calls = nil
+	asked := false
+	_, err := f.uninstall(func(context.Context, string) (bool, error) { asked = true; return true, nil }, "sale", "sael")
+	if !errors.Is(err, ErrModuleRefused) || !strings.Contains(err.Error(), `module sael unknown in database "demo"`) || asked {
+		t.Fatalf("err = %v, asked %v", err, asked)
+	}
+	if len(f.engine.calls) != 0 {
+		t.Errorf("calls = %v", f.engine.calls)
+	}
+}
+
+// A refused operation changes nothing, the states a dead run left included.
+func TestModuleRefusalsKeepTransientStates(t *testing.T) {
+	no := func(context.Context, string) (bool, error) { return false, nil }
+	for name, refused := range map[string]func(*moduleFixture) error{
+		"not installed": func(f *moduleFixture) error {
+			_, err := f.run(context.Background(), ModuleActionUpdate, "demo", "crm")
+			return err
+		},
+		"config drift": func(f *moduleFixture) error {
+			f.rewrite("    options:\n      limit_time_real: \"240\"\n")
+			_, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+			return err
+		},
+		"not confirmed": func(f *moduleFixture) error { _, err := f.uninstall(no, "sale"); return err },
+		"test of a module not installed": func(f *moduleFixture) error {
+			_, err := f.service.ModuleTest(context.Background(), ModuleTestRequest{Selector: f.selector, Database: "demo",
+				Modules: []string{"crm"}, Wait: WaitOptions{Policy: WaitFailFast}})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newModuleFixture(t)
+			f.pg.modules["stock"] = &fakeModule{state: "to upgrade", version: "18.0.1.0"}
+			if err := refused(f); err == nil {
+				t.Fatal("not refused")
+			}
+			if f.pg.modules["stock"].state != "to upgrade" {
+				t.Errorf("stock is %s", f.pg.modules["stock"].state)
+			}
+		})
+	}
+}
+
+// Nothing to do for the requested module, but the states are still reset.
+func TestModuleUnchangedStillResets(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["stock"] = &fakeModule{state: "to upgrade", version: "18.0.1.0"}
+	result, err := f.run(context.Background(), ModuleActionInstall, "demo", "sale")
+	if err != nil || result.Ran || f.pg.modules["stock"].state != "installed" || len(result.Warnings) != 1 {
+		t.Errorf("err = %v, stock is %s, result = %+v", err, f.pg.modules["stock"].state, result)
+	}
+}
+
+// The question is asked before the reset: a dependent left "to remove" is
+// installed again after it, so it must be in the question.
+func TestModuleUninstallAsksForTransientDependents(t *testing.T) {
+	f := newModuleFixture(t)
+	f.pg.modules["b"] = &fakeModule{state: "to remove", version: "18.0.1.0", depends: []string{"sale"}}
+	f.pg.modules["c"] = &fakeModule{state: "to install", depends: []string{"sale"}}
+	asked := ""
+	if _, err := f.uninstall(func(_ context.Context, q string) (bool, error) { asked = q; return true, nil }, "sale"); err != nil {
+		t.Fatal(err)
+	}
+	if asked != "Uninstall sale and their dependents b? Their data is deleted." {
+		t.Errorf("asked %q", asked)
 	}
 }

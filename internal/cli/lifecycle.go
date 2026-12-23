@@ -24,6 +24,7 @@ func newUpCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 				Selector: global.selector(cmd, deps), Wait: lockWait, Pull: pull, Reporter: global.reporter(),
 			})
 			if err != nil {
+				global.warn(result.Warnings) // what changed before the failure
 				return err
 			}
 			return global.print(deps, result, upText(result), result.Warnings)
