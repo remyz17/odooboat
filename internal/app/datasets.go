@@ -487,7 +487,11 @@ func (b boundEnvironment) dropDataset(ctx context.Context, pg, odoo runtime.Cont
 		return nil
 	}
 	if err := remove(ResourceDatabase, parts.database, func() error {
-		_, err := b.runSQL(ctx, pg, maintenanceDatabase, dropScript, map[string]string{"name": name})
+		script := dropScript
+		if strings.HasPrefix(name, "ob-restore-") {
+			script += dropLoaderScript // an interrupted restore leaves its role
+		}
+		_, err := b.runSQL(ctx, pg, maintenanceDatabase, script, map[string]string{"name": name})
 		if err != nil && b.closedNow(ctx, pg, name) {
 			err = fmt.Errorf("%w; database %q is left closed to connections", err, name)
 		}

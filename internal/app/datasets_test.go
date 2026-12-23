@@ -36,6 +36,8 @@ type fakeDatabase struct {
 	// created, in order.
 	template   bool
 	extensions []string
+	// loader is the role that still owns what a load created.
+	loader string
 }
 
 func odooDatabase(latest string) *fakeDatabase {
@@ -53,6 +55,7 @@ type sqlCall struct {
 	vars   map[string]string
 	user   string
 	role   string
+	cmd    []string
 }
 
 // pgFake answers the psql scripts and filestore commands of dataset
@@ -230,11 +233,11 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 			db = req.Cmd[i+1]
 		}
 		body, _ := io.ReadAll(req.Stdin)
-		p.calls = append(p.calls, sqlCall{db: db, script: "pg_restore"})
+		p.calls = append(p.calls, sqlCall{db: db, script: "pg_restore", cmd: req.Cmd})
 		if p.onScript != nil {
 			p.onScript("pg_restore")
 		}
-		return p.load(db, string(body))
+		return p.load(db, req.Cmd[slices.Index(req.Cmd, "-U")+1], string(body))
 	}
 	if req.Cmd[0] == "mv" {
 		if p.failOn != "" && strings.Contains(strings.Join(req.Cmd, " ")+" ", p.failOn) {
@@ -340,7 +343,7 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		p.dbs[call.db].extensions = append(p.dbs[call.db].extensions, m[1])
 	}
 	if strings.HasPrefix(call.db, "ob-restore-") && strings.HasPrefix(call.script, "\\restrict ") {
-		return p.load(call.db, call.script)
+		return p.load(call.db, call.role, call.script)
 	}
 	script := call.script
 	failed := false
@@ -388,6 +391,22 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 			p.sessions[name] = n - 1
 		}
 		return fmt.Sprintf("%d\n", n), 0
+	}
+	if strings.Contains(script, `CREATE ROLE :"name"`) {
+		p.roles[name] = true
+	}
+	if strings.Contains(script, "REASSIGN OWNED") {
+		if d := p.dbs[call.db]; call.role == envspec.PostgresUser && d.loader == call.vars["loader"] {
+			d.loader = ""
+		}
+	}
+	if strings.Contains(script, "DROP ROLE") {
+		for _, d := range p.dbs {
+			if d.loader == name {
+				return "ERROR: role \"" + name + "\" cannot be dropped because some objects depend on it\n", 1
+			}
+		}
+		delete(p.roles, name)
 	}
 	if strings.Contains(script, "OWNER TO") {
 		if d, ok := p.dbs[name]; ok {
@@ -1082,13 +1101,18 @@ func (p *pgFake) helperAdapt(req runtime.ExecRequest) (stdout, stderr string, co
 }
 
 // load plays psql or pg_restore loading an ob-restore- database.
-func (p *pgFake) load(db, body string) (string, int) {
+// load plays the load of a backup, which only the role made for it may do.
+func (p *pgFake) load(db, role, body string) (string, int) {
+	if role != db || !p.roles[role] {
+		return "FATAL: role \"" + role + "\" may not load \"" + db + "\"\n", 2
+	}
 	p.loads[db] = body
 	if p.loadFail {
+		p.dbs[db].empty, p.dbs[db].loader = false, role
 		return "psql:<stdin>:12: ERROR:  injected\n", 3
 	}
 	if d, ok := p.dbs[db]; ok {
-		d.empty = false
+		d.empty, d.loader = false, role
 		switch p.restoredVersion {
 		case "none":
 		case "":

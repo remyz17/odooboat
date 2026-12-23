@@ -55,11 +55,20 @@ type RestoreDatabaseResult struct {
 const renameScript = `ALTER DATABASE :"from" RENAME TO :"to";
 `
 
-// prepareUnaccentScript does what Odoo does when it creates a database with
-// unaccent: its indexes call the function, which PostgreSQL refuses unless
-// it is immutable, and pg_dump keeps no change to an extension's function.
-const prepareUnaccentScript = `CREATE EXTENSION unaccent WITH SCHEMA public;
-ALTER FUNCTION public.unaccent(text) IMMUTABLE;
+// createLoaderScript creates the role that loads one backup, then its
+// database, of the same name. The database never belongs to the loader, so
+// it stays hidden from Odoo, and Odoo's role is a member of the loader, so
+// that it can take over what the backup creates (ADR 0015 §3).
+const createLoaderScript = `CREATE ROLE :"name" LOGIN;
+GRANT :"name" TO :"odoo";
+` + emptyDatabaseScript
+
+// reassignScript runs in the restored database, as Odoo's role.
+const reassignScript = `REASSIGN OWNED BY :"loader" TO :"odoo";
+DROP OWNED BY :"loader";
+`
+
+const dropLoaderScript = `DROP ROLE IF EXISTS :"name";
 `
 
 // filestoreExtractScript extracts the tar on stdin into $1, as the
@@ -220,10 +229,6 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		return err
 	}
 	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: req.Name})
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, emptyDatabaseScript, map[string]string{"name": tmp, "role": envspec.StagingRole}); err != nil {
-		run.finish(ctx, err)
-		return err
-	}
 	fail := func(cause error) error {
 		if ctx.Err() != nil {
 			cause = leftInPreparation("restore", tmp, ctx.Err())
@@ -234,13 +239,26 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		return cause
 	}
 
-	// Only when the backup has it: its presence changes how Odoo searches.
-	if slices.Contains(extensions, archive.Extension{Name: "unaccent", Schema: "public"}) {
-		if _, err := b.runSQLAs(ctx, pg, envspec.SuperUser, tmp, prepareUnaccentScript, nil); err != nil {
-			return fail(err)
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, createLoaderScript,
+		map[string]string{"name": tmp, "odoo": envspec.PostgresUser, "role": envspec.StagingRole}); err != nil {
+		if ctx.Err() == nil {
+			// Without the database, no drop would remove the role.
+			if _, derr := b.runSQL(ctx, pg, maintenanceDatabase, dropLoaderScript, map[string]string{"name": tmp}); derr != nil {
+				err = fmt.Errorf("%w; removing its role: %w", err, derr)
+			}
 		}
+		return fail(err)
+	}
+	if err := b.prepareDatabase(ctx, pg, tmp, tmp, preparedExtensions(b.cfg.Postgres, extensions)); err != nil {
+		return fail(err)
 	}
 	if err := b.loadDatabase(ctx, pg, tmp, plan.db); err != nil {
+		return fail(err)
+	}
+	if _, err := b.runSQL(ctx, pg, tmp, reassignScript, map[string]string{"loader": tmp, "odoo": envspec.PostgresUser}); err != nil {
+		return fail(err)
+	}
+	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, dropLoaderScript, map[string]string{"name": tmp}); err != nil {
 		return fail(err)
 	}
 	files, err := b.loadFilestore(ctx, odoo, tmp, req, plan)
@@ -350,6 +368,24 @@ func refuseExtensions(extensions []archive.Extension) error {
 		"drop it from the source database, if nothing uses it, then make the backup again")
 }
 
+// preparedExtensions are the extensions to create before the load: pg_trgm,
+// as Odoo does; unaccent only when the backup has it, because its presence
+// changes how Odoo searches, and because pg_dump does not keep the change
+// Odoo makes to its function. The loader creates the others, except on
+// PostgreSQL 12, which lets no limited role create one.
+func preparedExtensions(major int, backup []archive.Extension) []string {
+	names := []string{"pg_trgm"}
+	for _, e := range backup {
+		if e.Name == "plpgsql" || slices.Contains(names, e.Name) {
+			continue
+		}
+		if major < 13 || e == (archive.Extension{Name: "unaccent", Schema: "public"}) {
+			names = append(names, e.Name)
+		}
+	}
+	return names
+}
+
 // backupExtensions lists the extensions the database part creates. Only
 // pg_restore reads a custom archive, so it runs in the postgres container;
 // the pre-data section holds no rows.
@@ -409,7 +445,8 @@ func copyFile(path string) func(io.Writer) error {
 	}
 }
 
-// loadDatabase streams the database part into tmp, in the postgres container.
+// loadDatabase streams the database part into tmp, in the postgres
+// container, as the role made for this load, which has the same name.
 func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database) error {
 	var cmd []string
 	var produce func(io.Writer) error
@@ -419,7 +456,7 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 		if err != nil {
 			return err
 		}
-		cmd = []string{"psql", "-X", "-q", "-U", envspec.PostgresUser, "-v", "ON_ERROR_STOP=1", "-d", tmp, "-f", "-"}
+		cmd = []string{"psql", "-X", "-q", "-U", tmp, "-v", "ON_ERROR_STOP=1", "-d", tmp, "-f", "-"}
 		produce = func(w io.Writer) error {
 			z, err := archive.OpenOdooZip(db.Path)
 			if err != nil {
@@ -438,7 +475,12 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 			return archive.FilterRestrict(w, r)
 		}
 	case archive.PgCustom:
-		cmd = []string{"pg_restore", "-U", envspec.PostgresUser, "--no-owner", "--no-acl", "--exit-on-error", "-d", tmp}
+		cmd = []string{"pg_restore", "-U", tmp, "--no-owner", "--no-acl", "--exit-on-error"}
+		if b.cfg.Postgres < 13 {
+			// Only an extension's owner, there the superuser, comments on it.
+			cmd = append(cmd, "--no-comments")
+		}
+		cmd = append(cmd, "-d", tmp)
 		produce = copyFile(db.Path)
 	default:
 		return fmt.Errorf("%w: format %s", ErrDatabase, db.Format)
