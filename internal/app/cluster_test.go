@@ -49,6 +49,10 @@ func TestUpPreparesCluster(t *testing.T) {
 		}
 		return ""
 	}
+	// A dataset's code can change its role's settings, for every dataset.
+	if !strings.Contains(rolesScript, `ALTER ROLE :"odoo" RESET ALL;`) {
+		t.Error("up keeps the settings that a dataset gave to Odoo's role")
+	}
 	if !strings.Contains(conf(), "db_template = odooboat_template\n") {
 		t.Errorf("odoo.conf:\n%s", conf())
 	}
