@@ -133,9 +133,6 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 			return "", false, err
 		}
 	}
-	if _, err := b.runSQL(ctx, pg, maintenanceDatabase, stagingRoleScript, map[string]string{"role": envspec.StagingRole}); err != nil {
-		return "", false, err
-	}
 
 	run := t.start("", StepCreate, Subject{Kind: ResourceDatabase, Name: target})
 	// From the first statement on the source, it is reopened on every

@@ -36,10 +36,11 @@ func TestValidDatabaseName(t *testing.T) {
 
 func TestReservedDatabasePrefix(t *testing.T) {
 	for name, want := range map[string]string{
-		"ob-test-1":    "ob-test-",
-		"ob-restore-x": "ob-restore-",
-		"ob-tests":     "",
-		"demo":         "",
+		"ob-test-1":           "ob-test-",
+		"ob-restore-x":        "ob-restore-",
+		"ob-tests":            "",
+		"odooboat_template_x": "odooboat_template",
+		"demo":                "",
 	} {
 		if got := ReservedDatabasePrefix(name); got != want {
 			t.Errorf("ReservedDatabasePrefix(%q) = %q, want %q", name, got, want)

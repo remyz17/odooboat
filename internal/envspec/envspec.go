@@ -55,7 +55,22 @@ const (
 	// StagingRole owns a cloned or restored database until it is ready, so
 	// Odoo's list_dbs, and with it the cron workers, ignore it (ADR 0012 A1.1).
 	StagingRole = "odooboat_staging"
+	// Template and TemplateUnaccent are what Odoo copies to create a
+	// database: a role that is not a superuser cannot prepare the unaccent
+	// extension itself (ADR 0015 §4).
+	Template         = "odooboat_template"
+	TemplateUnaccent = "odooboat_template_unaccent"
 )
+
+// TemplateFor is the template that fits Odoo's options. There are two
+// because Odoo searches differently as soon as unaccent is present.
+func TemplateFor(options map[string]string) string {
+	switch strings.ToLower(options["unaccent"]) {
+	case "", "0", "no", "false", "off", "none":
+		return Template
+	}
+	return TemplateUnaccent
+}
 
 // Identity names the environment and the operation creating resources.
 type Identity struct {
@@ -320,6 +335,7 @@ func OdooConf(cfg config.ResolvedConfig, postgresHost, masterPassword string, co
 		{"db_port", strconv.Itoa(PostgresPort)},
 		{"db_user", PostgresUser},
 		{"db_password", PostgresPassword},
+		{"db_template", TemplateFor(cfg.Odoo.Options)},
 		{"data_dir", DataDir},
 		{"addons_path", strings.Join(addons, ",")},
 		{"http_interface", "0.0.0.0"},

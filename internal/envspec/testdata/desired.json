@@ -26,7 +26,7 @@
       "odooboat.role": "odoo",
       "odooboat.schema": "1",
       "odooboat.scope": "environment",
-      "odooboat.spec": "sha256:03d54c23b2dc9bee11e7f2354b50fc8a6b6ea69bf0a5a42d94eddc5b3786870d",
+      "odooboat.spec": "sha256:30c8f0f010d5f2121b61b66b2ab5e88ff287265087dd25e484f72f4db0b78741",
       "odooboat.workspace": "11111111-1111-4111-8111-111111111111"
     },
     "Env": null,
@@ -70,7 +70,7 @@
       }
     ]
   },
-  "odooHash": "sha256:03d54c23b2dc9bee11e7f2354b50fc8a6b6ea69bf0a5a42d94eddc5b3786870d",
+  "odooHash": "sha256:30c8f0f010d5f2121b61b66b2ab5e88ff287265087dd25e484f72f4db0b78741",
   "postgres": {
     "Name": "ob-acme-default-postgres-3f9a2c1e",
     "Image": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",

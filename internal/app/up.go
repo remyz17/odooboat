@@ -264,9 +264,9 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 
 	for _, step := range steps {
 		if step.role == runtime.RoleOdoo && step.container != nil {
-			// PostgreSQL is ready, and odoo would resume what a killed
-			// module operation left (ADR 0013 A3.1).
-			removed, err := settleBeforeOdoo(ctx, env, leftovers, t, &result.Warnings)
+			// PostgreSQL is ready. Odoo needs its role, and would resume
+			// what a killed module operation left (ADR 0013 A3.1).
+			removed, err := prepareForOdoo(ctx, env, leftovers, t, &result.Warnings)
 			result.Resources = append(result.Resources, removed...)
 			if err != nil {
 				return result, partial(err, result.Resources)
@@ -307,11 +307,9 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	return result, err
 }
 
-// settleBeforeOdoo settles the jobs up stopped, once PostgreSQL is ready.
-func settleBeforeOdoo(ctx context.Context, env LockedEnvironment, jobs []leftoverJob, t *tracker, warnings *[]string) ([]ResourceReport, error) {
-	if len(jobs) == 0 {
-		return nil, nil
-	}
+// prepareForOdoo prepares the cluster, then settles the jobs up stopped,
+// once PostgreSQL is ready.
+func prepareForOdoo(ctx context.Context, env LockedEnvironment, jobs []leftoverJob, t *tracker, warnings *[]string) ([]ResourceReport, error) {
 	b, err := boundFromLocked(env)
 	if err != nil {
 		return nil, err
@@ -319,6 +317,12 @@ func settleBeforeOdoo(ctx context.Context, env LockedEnvironment, jobs []leftove
 	pg, err := b.running(ctx, runtime.RolePostgres)
 	if err != nil {
 		return nil, err
+	}
+	if err := b.prepareCluster(ctx, pg); err != nil {
+		return nil, err
+	}
+	if len(jobs) == 0 {
+		return nil, nil
 	}
 	return b.settleLeftoverJobs(ctx, pg, jobs, t, warnings)
 }

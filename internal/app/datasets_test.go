@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -31,6 +32,10 @@ type fakeDatabase struct {
 	// only one, with the maintenance database, that a superuser session
 	// may open (ADR 0015 §1).
 	empty bool
+	// template marks a finished template; extensions are what a preparation
+	// created, in order.
+	template   bool
+	extensions []string
 }
 
 func odooDatabase(latest string) *fakeDatabase {
@@ -65,6 +70,10 @@ type pgFake struct {
 	// unconverted plays a cluster of an earlier build, which has no role
 	// postgres.
 	unconverted bool
+	// odooSuperuser makes odoo a superuser beside postgres; superPassword
+	// says whether postgres has a password; stagingGranted whether odoo is
+	// a member of the preparation role.
+	odooSuperuser, superPassword, stagingGranted bool
 	// testExit, when set, is the exit code of every test command, as when
 	// the check itself fails.
 	testExit int
@@ -316,6 +325,20 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	if out, code, ok := p.moduleSQL(call); ok {
 		return out, code
 	}
+	if call.script == clusterStateScript {
+		return p.clusterState(call.vars["template"]), 0
+	}
+	if call.script == rolesScript {
+		p.roles[call.vars["odoo"]], p.roles[call.vars["staging"]] = true, true
+		p.superPassword, p.stagingGranted = false, true
+		return "", 0
+	}
+	for _, m := range createdExtensionRe.FindAllStringSubmatch(call.script, -1) {
+		if call.role != envspec.SuperUser {
+			return "ERROR: permission denied to create extension\n", 1
+		}
+		p.dbs[call.db].extensions = append(p.dbs[call.db].extensions, m[1])
+	}
 	if strings.HasPrefix(call.db, "ob-restore-") && strings.HasPrefix(call.script, "\\restrict ") {
 		return p.load(call.db, call.script)
 	}
@@ -332,6 +355,9 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 			d.allowConnections = false
 		}
 	}
+	if strings.Contains(script, "IS_TEMPLATE true") {
+		p.dbs[name].template = true
+	}
 	if strings.Contains(script, "DROP DATABASE") {
 		delete(p.dbs, name)
 	}
@@ -347,7 +373,7 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	}
 	if strings.Contains(script, "TEMPLATE template0") {
 		p.dbs[name] = &fakeDatabase{owner: call.vars["role"], allowConnections: true, empty: true}
-	} else if strings.Contains(script, "TEMPLATE") {
+	} else if strings.Contains(script, `TEMPLATE :"source"`) {
 		source, target := call.vars["source"], call.vars["target"]
 		src, ok := p.dbs[source]
 		if !ok || src.allowConnections || p.sessions[source] > 0 {
@@ -362,9 +388,6 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 			p.sessions[name] = n - 1
 		}
 		return fmt.Sprintf("%d\n", n), 0
-	}
-	if strings.Contains(script, "CREATE ROLE") {
-		p.roles[call.vars["role"]] = true
 	}
 	if strings.Contains(script, "OWNER TO") {
 		if d, ok := p.dbs[name]; ok {
@@ -386,6 +409,27 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	return "", 0
 }
 
+var createdExtensionRe = regexp.MustCompile(`CREATE EXTENSION "([^"]+)"`)
+
+// clusterState answers clusterStateScript.
+func (p *pgFake) clusterState(template string) string {
+	super, state := "f", "missing"
+	if p.odooSuperuser {
+		super = "t"
+	}
+	if d, ok := p.dbs[template]; ok {
+		switch {
+		case d.owner != envspec.SuperUser:
+			state = "foreign"
+		case d.template:
+			state = "ready"
+		default:
+			state = "interrupted"
+		}
+	}
+	return super + "|" + state + "\n"
+}
+
 func (p *pgFake) listing() string {
 	type row struct {
 		Name             string `json:"name"`
@@ -394,6 +438,9 @@ func (p *pgFake) listing() string {
 	}
 	rows := []row{}
 	for name, d := range p.dbs {
+		if d.template {
+			continue
+		}
 		rows = append(rows, row{name, d.owner, d.allowConnections})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
