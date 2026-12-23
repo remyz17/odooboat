@@ -45,7 +45,7 @@ func shellCommand(db string, args []string) []string {
 // psqlCommand stops a script at its first error, so a failing script exits
 // non-zero; later arguments can override it.
 func psqlCommand(db string, args []string) []string {
-	return append([]string{"psql", "-U", envspec.PostgresUser, "-v", "ON_ERROR_STOP=1", "-d", db}, args...)
+	return append([]string{"psql", "-U", envspec.PostgresUser, "-v", "ON_ERROR_STOP=1", "-d", connectTo(db)}, args...)
 }
 
 // Shell opens Odoo's shell on a database, in the running Odoo container.

@@ -100,6 +100,14 @@ func roleFor(db string) string {
 	return envspec.PostgresUser
 }
 
+// connectTo is the -d value that opens database db. PostgreSQL's programs
+// read a bare name that holds "=" as a connection string, whose user wins
+// over -U, and code in a dataset can rename Odoo's other databases
+// (ADR 0015 §1).
+func connectTo(db string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(db) + "'"
+}
+
 // runSQL runs script on database db, as the role that may open it.
 func (b boundEnvironment) runSQL(ctx context.Context, pg runtime.ContainerInfo, db, script string, vars map[string]string) (string, error) {
 	return b.runSQLAs(ctx, pg, roleFor(db), db, script, vars)
@@ -118,7 +126,7 @@ func (b boundEnvironment) unconverted() error {
 // Names reach SQL only through vars, as psql variables: psql interpolates
 // them in a script read from stdin, never in -c.
 func (b boundEnvironment) runSQLAs(ctx context.Context, pg runtime.ContainerInfo, role, db, script string, vars map[string]string) (string, error) {
-	cmd := []string{"psql", "-U", role, "-d", db, "-AtXq", "-v", "ON_ERROR_STOP=1"}
+	cmd := []string{"psql", "-U", role, "-d", connectTo(db), "-AtXq", "-v", "ON_ERROR_STOP=1"}
 	keys := make([]string, 0, len(vars))
 	for k := range vars {
 		keys = append(keys, k)
@@ -265,9 +273,12 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 		info := DatasetInfo{Name: d.Name, State: datasetState(d), Default: d.Name == chosen}
 		if info.State == DatasetClosed {
 			// Only a clone killed with SIGKILL, or a crashed host, leaves one.
-			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				`database %q is closed to connections; reopen it with: odooboat psql -d postgres -- -c 'ALTER DATABASE "%s" ALLOW_CONNECTIONS true'`,
-				d.Name, d.Name))
+			warning := fmt.Sprintf("database %q is closed to connections", d.Name)
+			if config.ValidDatabaseName(d.Name) {
+				// Another name could run something else once pasted.
+				warning += fmt.Sprintf(`; reopen it with: odooboat psql -d postgres -- -c 'ALTER DATABASE "%s" ALLOW_CONNECTIONS true'`, d.Name)
+			}
+			result.Warnings = append(result.Warnings, warning)
 		}
 		if r, ok := records[d.Name]; ok && r.Origin.Kind != "" {
 			info.Origin = &DatasetOrigin{Kind: r.Origin.Kind, Time: r.Origin.Time}

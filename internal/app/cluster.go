@@ -19,8 +19,8 @@ const clusterStateScript = `SELECT coalesce((SELECT rolsuper FROM pg_roles WHERE
             FROM pg_database WHERE datname = :'template'), 'missing');
 `
 
-// rolesScript brings the roles to ADR 0015 §2. It sets Odoo's password every
-// time, because code in a dataset can change it.
+// rolesScript brings the roles to ADR 0015 §2. It sets Odoo's password and
+// resets its settings every time, because code in a dataset can change them.
 const rolesScript = `ALTER ROLE :"super" PASSWORD NULL;
 SELECT NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'odoo') AS no_odoo,
        NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'staging') AS no_staging \gset
@@ -30,6 +30,7 @@ CREATE ROLE :"odoo";
 \if :no_staging
 CREATE ROLE :"staging" NOLOGIN;
 \endif
+ALTER ROLE :"odoo" RESET ALL;
 ALTER ROLE :"odoo" LOGIN CREATEDB PASSWORD :'password';
 GRANT :"staging" TO :"odoo";
 `

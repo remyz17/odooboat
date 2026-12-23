@@ -191,7 +191,7 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 		return "", 0
 	}
 	if req.Cmd[0] == "pg_dump" {
-		db := req.Cmd[len(req.Cmd)-1]
+		db, _ := connection(req.Cmd[len(req.Cmd)-1])
 		p.calls = append(p.calls, sqlCall{db: db, script: "pg_dump"})
 		if p.onScript != nil {
 			p.onScript("pg_dump")
@@ -230,7 +230,7 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 	if req.Cmd[0] == "pg_restore" {
 		var db string
 		if i := slices.Index(req.Cmd, "-d"); i >= 0 {
-			db = req.Cmd[i+1]
+			db, _ = connection(req.Cmd[i+1])
 		}
 		body, _ := io.ReadAll(req.Stdin)
 		p.calls = append(p.calls, sqlCall{db: db, script: "pg_restore", cmd: req.Cmd})
@@ -290,6 +290,19 @@ func (p *pgFake) exec(req runtime.ExecRequest) (string, int) {
 	return "", 0
 }
 
+// connection reads the value of -d as PostgreSQL's programs do: one that
+// holds "=" is a connection string, whose user wins over -U.
+func connection(value string) (db, user string) {
+	if !strings.Contains(value, "=") {
+		return value, ""
+	}
+	params := map[string]string{}
+	for _, m := range regexp.MustCompile(`(\w+)=(?:'((?:[^'\\]|\\.)*)'|(\S*))`).FindAllStringSubmatch(value, -1) {
+		params[m[1]] = regexp.MustCompile(`\\(.)`).ReplaceAllString(m[2], "$1") + m[3]
+	}
+	return params["dbname"], params["user"]
+}
+
 func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	call := sqlCall{vars: map[string]string{}, user: req.User}
 	for i := 0; i < len(req.Cmd)-1; i++ {
@@ -303,6 +316,11 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 				call.vars[k] = v
 			}
 		}
+	}
+	db, user := connection(call.db)
+	call.db = db
+	if user != "" {
+		call.role = user
 	}
 	if req.Stdin != nil {
 		script, _ := io.ReadAll(req.Stdin)
@@ -648,7 +666,7 @@ func TestDatabaseSelection(t *testing.T) {
 		if _, err := f.psql(""); err != nil {
 			t.Fatal(err)
 		}
-		if cmd := f.lastSession().req.Cmd; !slices.Equal(cmd[5:7], []string{"-d", "postgres"}) {
+		if cmd := f.lastSession().req.Cmd; !slices.Equal(cmd[5:7], []string{"-d", "dbname='postgres'"}) {
 			t.Fatalf("psql command = %q", cmd)
 		}
 	})
@@ -1142,5 +1160,64 @@ func TestUnconvertedCluster(t *testing.T) {
 	if !errors.Is(err, ErrIncompatibleData) || errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "was made by an earlier odooboat") ||
 		Hint(err) != "use the odooboat build that made it, or convert the cluster (ADR 0015 §6)" {
 		t.Fatalf("err = %v (hint %q)", err, Hint(err))
+	}
+}
+
+// A function of a dataset may rename Odoo's other databases, so a name read
+// from the cluster never becomes a connection string, which could name the
+// superuser (ADR 0015 §1).
+func TestDatabaseNameIsNotAConnectionString(t *testing.T) {
+	for _, name := range []string{"dbname=prod user=postgres", "postgresql://postgres@/prod", `it's a \ name`} {
+		if db, user := connection(connectTo(name)); db != name || user != "" {
+			t.Errorf("connectTo(%q) = %q, read as database %q, user %q", name, connectTo(name), db, user)
+		}
+	}
+
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	const hostile = "dbname=prod user=postgres"
+	closed := odooDatabase("18.0.1.3")
+	closed.allowConnections = false
+	fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3"), hostile: odooDatabase("18.0.1.3"), "x'; id; '": closed})
+	result, err := f.service.ListDatabases(context.Background(), DatabaseListRequest{Selector: f.selector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Databases) != 3 || len(fake.scriptsTo(hostile)) != 1 {
+		t.Errorf("databases %+v, scripts to the renamed one %d", result.Databases, len(fake.scriptsTo(hostile)))
+	}
+	if w := strings.Join(result.Warnings, "\n"); !strings.Contains(w, "closed to connections") || strings.Contains(w, "ALTER DATABASE") {
+		t.Errorf("a command to paste must not hold such a name: %q", w)
+	}
+}
+
+// A leftover's name leads to its filestore: one that is no dataset name
+// could lead to another's.
+func TestLeftoverThrowawayWithInvalidName(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	const hostile = "ob-test-/../prod"
+	leftover, invalid := odooDatabase("18.0.1.3"), odooDatabase("18.0.1.3")
+	leftover.owner, invalid.owner = envspec.StagingRole, envspec.StagingRole
+	fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3"), "ob-test-1": leftover, hostile: invalid})
+	fake.filestores["prod"] = true
+	b, release, err := f.service.connectBound(context.Background(), f.selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	pg, err := b.running(context.Background(), runtime.RolePostgres)
+	if err != nil {
+		t.Fatal(err)
+	}
+	odoo, err := b.running(context.Background(), runtime.RoleOdoo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.removeLeftoverThrowaways(context.Background(), pg, odoo, newTracker(nil)); err != nil {
+		t.Fatal(err)
+	}
+	if fake.dbs["ob-test-1"] != nil || fake.dbs[hostile] == nil || !fake.filestores["prod"] {
+		t.Errorf("databases %v, filestores %v", fake.dbs, fake.filestores)
 	}
 }

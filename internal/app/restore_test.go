@@ -542,3 +542,31 @@ func TestRestoreFailureDropsLoader(t *testing.T) {
 		})
 	}
 }
+
+// An extension stays in the schema the backup names: its indexes name the
+// operator classes with it.
+func TestRestoreExtensionSchema(t *testing.T) {
+	const preData = "CREATE SCHEMA tools;\nCREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA tools;\n"
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{})
+	fake.preData = preData
+	if _, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.dbs["prod"].extensions; len(got) != 0 {
+		t.Errorf("prepared %v, want the load to create pg_trgm in its schema", got)
+	}
+
+	engine := newResourceEngine(t)
+	engine.images[postgresRef(t, 12)] = runtime.ImageInfo{ID: "sha256:" + strings.Repeat("4", 64), Arch: "arm64", Env: []string{"PG_MAJOR=12"}}
+	engine.images["sha256:"+strings.Repeat("4", 64)] = engine.images[postgresRef(t, 12)]
+	f = newLifecycle(t, engine, "  postgres: 12\n")
+	f.mustUp()
+	fake = f.databases(map[string]*fakeDatabase{})
+	fake.preData = preData
+	_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 14)})
+	if !errors.Is(err, ErrIncompatibleData) || !strings.Contains(err.Error(), `extension pg_trgm in schema "tools"`) || len(tmpDatabases(fake)) != 0 || len(restoreRoles(fake)) != 0 {
+		t.Errorf("on 12: err = %v", err)
+	}
+}

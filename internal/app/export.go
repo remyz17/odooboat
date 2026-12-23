@@ -133,7 +133,7 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 	}
 	stderr := &lastLines{max: 50}
 	run, err := b.containers.ExecContainer(ctx, pg.ID, runtime.ExecRequest{
-		Cmd: []string{"pg_dump", "-U", envspec.PostgresUser, "--no-owner", "-d", req.Name}, User: postgresSystemUser,
+		Cmd: []string{"pg_dump", "-U", envspec.PostgresUser, "--no-owner", "-d", connectTo(req.Name)}, User: postgresSystemUser,
 		Stdout: dump, Stderr: stderr})
 	if err != nil {
 		return result, err

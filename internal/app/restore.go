@@ -188,7 +188,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	if err != nil {
 		return err
 	}
-	if err := refuseExtensions(extensions); err != nil {
+	if err := refuseExtensions(b.cfg.Postgres, extensions); err != nil {
 		return err
 	}
 	dbs, err := b.listDatabases(ctx, pg)
@@ -353,10 +353,17 @@ func restoreSource(req RestoreDatabaseRequest) string {
 }
 
 // refuseExtensions refuses a backup that needs an extension the role
-// loading it may not create (ADR 0015 §3).
-func refuseExtensions(extensions []archive.Extension) error {
+// loading it may not create (ADR 0015 §3). On PostgreSQL 12 the extensions
+// are created before the load, when only the public schema exists.
+func refuseExtensions(major int, extensions []archive.Extension) error {
 	refused := archive.RefusedExtensions(extensions)
 	if len(refused) == 0 {
+		for _, e := range extensions {
+			if major < 13 && e.Name != "plpgsql" && e.Schema != "public" {
+				return WithHint(fmt.Errorf("%w: the backup has the PostgreSQL extension %s in schema %q; on PostgreSQL %d, only the public schema is supported",
+					ErrIncompatibleData, e.Name, e.Schema, major), "configure PostgreSQL 13 or later")
+			}
+		}
 		return nil
 	}
 	noun := "extension"
@@ -369,12 +376,16 @@ func refuseExtensions(extensions []archive.Extension) error {
 }
 
 // preparedExtensions are the extensions to create before the load: pg_trgm,
-// as Odoo does; unaccent only when the backup has it, because its presence
+// as Odoo does, unless the backup has it in another schema, which its
+// indexes then name; unaccent only when the backup has it, because its presence
 // changes how Odoo searches, and because pg_dump does not keep the change
 // Odoo makes to its function. The loader creates the others, except on
 // PostgreSQL 12, which lets no limited role create one.
 func preparedExtensions(major int, backup []archive.Extension) []string {
-	names := []string{"pg_trgm"}
+	var names []string
+	if !slices.ContainsFunc(backup, func(e archive.Extension) bool { return e.Name == "pg_trgm" && e.Schema != "public" }) {
+		names = append(names, "pg_trgm")
+	}
 	for _, e := range backup {
 		if e.Name == "plpgsql" || slices.Contains(names, e.Name) {
 			continue
@@ -456,7 +467,7 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 		if err != nil {
 			return err
 		}
-		cmd = []string{"psql", "-X", "-q", "-U", tmp, "-v", "ON_ERROR_STOP=1", "-d", tmp, "-f", "-"}
+		cmd = []string{"psql", "-X", "-q", "-U", tmp, "-v", "ON_ERROR_STOP=1", "-d", connectTo(tmp), "-f", "-"}
 		produce = func(w io.Writer) error {
 			z, err := archive.OpenOdooZip(db.Path)
 			if err != nil {
@@ -480,7 +491,7 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 			// Only an extension's owner, there the superuser, comments on it.
 			cmd = append(cmd, "--no-comments")
 		}
-		cmd = append(cmd, "-d", tmp)
+		cmd = append(cmd, "-d", connectTo(tmp))
 		produce = copyFile(db.Path)
 	default:
 		return fmt.Errorf("%w: format %s", ErrDatabase, db.Format)

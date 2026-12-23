@@ -16,7 +16,7 @@ func TestShellCommand(t *testing.T) {
 }
 
 func TestPsqlCommand(t *testing.T) {
-	want := []string{"psql", "-U", "odoo", "-v", "ON_ERROR_STOP=1", "-d", "db", "-c", "select 1"}
+	want := []string{"psql", "-U", "odoo", "-v", "ON_ERROR_STOP=1", "-d", "dbname='db'", "-c", "select 1"}
 	if got := psqlCommand("db", []string{"-c", "select 1"}); !slices.Equal(got, want) {
 		t.Fatalf("psqlCommand = %q", got)
 	}
