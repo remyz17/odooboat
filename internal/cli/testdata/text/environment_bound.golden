@@ -1,5 +1,5 @@
 dev  ✓ bound
-  workspace    current        0f1e2d3c-4b5
+  workspace    current        0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b
   runtime      local (docker, desktop-linux)
   bound        matches        local (docker, desktop-linux)
   engine       0123456789ab   docker-info

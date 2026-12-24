@@ -1,7 +1,7 @@
 dev  ✓ image built
-  image        odooboat/environment:247d32734a9d
+  image        odooboat/environment:247d32734a9d17c8553bccc0c92c1fdcd51c0ab4c07a8013a1aee81097837b5e
   id           0123456789ab
-  base         pulled   ghcr.io/remyz17/odooboat-base:18.0-py3.12@sha256:fedcba987654
+  base         pulled   ghcr.io/remyz17/odooboat-base:18.0-py3.12@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
   odoo         18.0, python 3.13, postgres client 16
   sources      embedded
   community    https://github.com/odoo/odoo.git@0123456789ab

@@ -129,11 +129,9 @@ func TestPrinterIdentifiers(t *testing.T) {
 	for _, c := range []struct{ got, want string }{
 		{p.ID(digest), "0123456789ab"},
 		{p.ID("0123456789abcdef"), "0123456789ab"},
+		{p.ID("0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"), "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"},
+		{p.ID("ABCD:EFGH:IJKL:MNOP:QRST"), "ABCD:EFGH:IJKL:MNOP:QRST"},
 		{p.ID("abc"), "abc"},
-		{p.Ref("postgres:16@" + digest), "postgres:16@sha256:0123456789ab"},
-		{p.Ref("odooboat/environment:1a2b"), "odooboat/environment:1a2b"},
-		{p.Ref("odooboat/environment:247d32734a9d17c8553bccc0c92c1fdcd51c0ab4c07a8013a1aee81097837b5e"), "odooboat/environment:247d32734a9d"},
-		{p.Ref("registry:5000/odooboat/environment:247d32734a9d17c8553bccc0c92c1fdcd51c0ab4c07a8013a1aee81097837b5e"), "registry:5000/odooboat/environment:247d32734a9d"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)
