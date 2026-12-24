@@ -181,6 +181,20 @@ func TestRestoreDatabase(t *testing.T) {
 		if len(fake.adaptRequests) != 0 || result.Identity != "kept" || result.Neutralized {
 			t.Errorf("adapt %+v, result %+v", fake.adaptRequests, result)
 		}
+
+		fake = f.databases(map[string]*fakeDatabase{})
+		fake.onScript = func(script string) {
+			if script == seriesScript { // the load is done
+				for _, d := range fake.dbs {
+					d.neutralized = true
+				}
+			}
+		}
+		result, err = f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15),
+			NoNeutralize: true, KeepIdentity: true})
+		if err != nil || !result.Neutralized || len(fake.adaptRequests) != 0 {
+			t.Errorf("a backup already neutralized: adapt %+v, result %+v, err %v", fake.adaptRequests, result, err)
+		}
 	})
 
 	t.Run("existing name without replace", func(t *testing.T) {

@@ -38,6 +38,10 @@ type fakeDatabase struct {
 	extensions []string
 	// loader is the role that still owns what a load created.
 	loader string
+	// neutralized is the database's own mark, database.is_neutralized.
+	neutralized bool
+	// unreadable makes reading the series fail.
+	unreadable bool
 }
 
 func odooDatabase(latest string) *fakeDatabase {
@@ -346,6 +350,15 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 	if out, code, ok := p.moduleSQL(call); ok {
 		return out, code
 	}
+	if strings.Contains(call.script, "database.is_neutralized") {
+		if p.dbs[call.db].neutralized {
+			return "t\n", 0
+		}
+		return "f\n", 0
+	}
+	if call.script == seriesScript && p.dbs[call.db].unreadable {
+		return "ERROR: injected\n", 3
+	}
 	if call.script == clusterStateScript {
 		return p.clusterState(call.vars["template"]), 0
 	}
@@ -400,7 +413,7 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		if !ok || src.allowConnections || p.sessions[source] > 0 {
 			return "ERROR: source database \"" + source + "\" is being accessed by other users\n", 1
 		}
-		p.dbs[target] = &fakeDatabase{owner: call.vars["role"], allowConnections: true, latestVersion: src.latestVersion}
+		p.dbs[target] = &fakeDatabase{owner: call.vars["role"], allowConnections: true, latestVersion: src.latestVersion, neutralized: src.neutralized}
 	}
 	if strings.Contains(script, "count(*) FROM pg_stat_activity") {
 		p.sessionPolls++
@@ -576,7 +589,7 @@ func TestSeriesOf(t *testing.T) {
 
 func TestDatabaseSelection(t *testing.T) {
 	f := newLifecycle(t, newResourceEngine(t), "")
-	first := f.mustUp()
+	f.mustUp()
 	mixed := func() map[string]*fakeDatabase {
 		closed := odooDatabase("18.0.1.3")
 		closed.allowConnections = false
@@ -660,8 +673,12 @@ func TestDatabaseSelection(t *testing.T) {
 	t.Run("none", func(t *testing.T) {
 		f.databases(map[string]*fakeDatabase{"ob-test-1": odooDatabase("18.0.1.3")})
 		_, err := f.shell("")
-		if !errors.Is(err, ErrDatabase) || !strings.Contains(Hint(err), "database manager") || !strings.Contains(Hint(err), first.URL) {
-			t.Fatalf("shell without databases = %v, want ErrDatabase naming the manager at %s", err, first.URL)
+		if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "no database ready to use") || Hint(err) != "odooboat db list" {
+			t.Fatalf("shell with only a throwaway database = %v (hint %q)", err, Hint(err))
+		}
+		f.databases(map[string]*fakeDatabase{})
+		if _, err := f.shell(""); !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "has no database yet") || Hint(err) != "create one with odooboat db create NAME" {
+			t.Fatalf("shell without databases = %v (hint %q)", err, Hint(err))
 		}
 		if _, err := f.psql(""); err != nil {
 			t.Fatal(err)
@@ -795,6 +812,45 @@ func TestListDatabases(t *testing.T) {
 	for _, d := range result.Databases {
 		if d.Default {
 			t.Fatalf("two ready databases and no configuration marked %q as default", d.Name)
+		}
+	}
+}
+
+// One database that cannot be read does not hide the others.
+func TestListDatabasesUnreadableSeries(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	broken := odooDatabase("18.0.1.3")
+	broken.unreadable = true
+	f.databases(map[string]*fakeDatabase{"broken": broken, "demo": odooDatabase("18.0.1.3")})
+	result, err := f.list()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Databases) != 2 || result.Databases[0].Series != "" || result.Databases[1].Series != "18.0" {
+		t.Errorf("databases = %+v", result.Databases)
+	}
+	if !slices.ContainsFunc(result.Warnings, func(w string) bool {
+		return strings.Contains(w, `the series of database "broken" could not be read`) && strings.Contains(w, "injected")
+	}) {
+		t.Errorf("warnings = %q", result.Warnings)
+	}
+}
+
+func TestListDatabasesConfiguredMissing(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "  database:\n    name: missing\n")
+	f.mustUp()
+	for name, dbs := range map[string]map[string]*fakeDatabase{
+		"others exist": {"demo": odooDatabase("18.0.1.3")},
+		"none exists":  {},
+	} {
+		f.databases(dbs)
+		result, err := f.list()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(result.Warnings, `database.name is "missing", which does not exist; create it with: odooboat db create missing`) {
+			t.Errorf("%s: warnings = %q", name, result.Warnings)
 		}
 	}
 }
@@ -1108,6 +1164,9 @@ func (p *pgFake) helperAdapt(req runtime.ExecRequest) (stdout, stderr string, co
 	}
 	if p.adaptCrash {
 		return "", "Traceback (most recent call last):\nImportError: boom\n", 2
+	}
+	if d := p.dbs[call.db]; d != nil && call.neutralize {
+		d.neutralized = true
 	}
 	report := map[string]any{"protocol": 1, "ok": len(p.adaptProblems) == 0, "neutralized": call.neutralize,
 		"problems": append([]string{}, p.adaptProblems...)}

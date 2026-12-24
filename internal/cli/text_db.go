@@ -16,11 +16,8 @@ var stateWords = map[app.DatasetState]string{app.DatasetPreparing: "in preparati
 func (d dbListText) RenderText(p *ui.Printer) error {
 	p.Headline(d.Environment, "databases", ui.ToneNone)
 	if len(d.Databases) == 0 {
-		where := "the database manager at /web/database/manager"
-		if d.URL != "" {
-			where = "the database manager at " + d.URL + "/web/database/manager"
-		}
-		p.Rows([]string{"no databases yet; create one with " + where})
+		p.Rows([]string{"no databases yet; create one with odooboat db create NAME"})
+		p.Warnings(d.Warnings)
 		return p.Err()
 	}
 	rows := [][]string{{"NAME", "SERIES", "STATE", "FROM", "DEFAULT"}}

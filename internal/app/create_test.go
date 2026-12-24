@@ -306,3 +306,23 @@ func TestUpCreatesConfiguredDatabase(t *testing.T) {
 		}
 	})
 }
+
+// PostgreSQL's own databases exist in every cluster, and db list hides them.
+func TestSystemDatabaseNames(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+	for _, name := range []string{"postgres", "template0", "template1"} {
+		_, createErr := f.create(context.Background(), name, DatasetCreateOptions{}, nil)
+		_, cloneErr := f.clone(context.Background(), "demo", name, false)
+		_, restoreErr := f.restore(context.Background(), RestoreDatabaseRequest{Name: name, File: customDump(t, 15)})
+		for command, err := range map[string]error{"create": createErr, "clone": cloneErr, "restore": restoreErr} {
+			if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), `"`+name+`" is a database of PostgreSQL itself`) {
+				t.Errorf("%s %s: err = %v", command, name, err)
+			}
+		}
+	}
+	if len(fake.calls) != 0 {
+		t.Errorf("calls %q", fake.order())
+	}
+}

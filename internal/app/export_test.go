@@ -96,6 +96,56 @@ func TestExportDatabase(t *testing.T) {
 		}
 	})
 
+	t.Run("file created during the export", func(t *testing.T) {
+		for _, force := range []bool{false, true} {
+			fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+			dir := t.TempDir()
+			file := filepath.Join(dir, "demo.zip")
+			fake.onScript = func(script string) {
+				if script == "pg_dump" {
+					os.WriteFile(file, []byte("theirs"), 0o644)
+				}
+			}
+			_, err := f.export(context.Background(), "demo", file, force)
+			b, _ := os.ReadFile(file)
+			if l := leftovers(t, dir); len(l) != 0 {
+				t.Errorf("force %v: leftovers %v", force, l)
+			}
+			if force {
+				if err != nil || string(b) == "theirs" {
+					t.Errorf("with force: err %v, content %q", err, b)
+				}
+			} else if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "was created during the export") || string(b) != "theirs" {
+				t.Errorf("without force: err %v, content %q", err, b)
+			}
+		}
+	})
+
+	t.Run("directory refused before anything runs", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes everywhere")
+		}
+		fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
+		readOnly := filepath.Join(t.TempDir(), "ro")
+		closed := filepath.Join(t.TempDir(), "closed")
+		os.MkdirAll(readOnly, 0o755)
+		os.MkdirAll(filepath.Join(closed, "in"), 0o755)
+		os.Chmod(readOnly, 0o555)
+		os.Chmod(closed, 0)
+		t.Cleanup(func() { os.Chmod(readOnly, 0o755); os.Chmod(closed, 0o755) })
+		for dir, want := range map[string]string{readOnly: "cannot be written", filepath.Join(closed, "in"): "permission denied",
+			filepath.Join(readOnly, "none"): "does not exist"} {
+			_, err := f.export(context.Background(), "demo", filepath.Join(dir, "demo.zip"), false)
+			if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), dir) ||
+				strings.Contains(err.Error(), ".odooboat-") || (want != "does not exist" && strings.Contains(err.Error(), "does not exist")) {
+				t.Errorf("%s: err = %v, want %q", dir, err, want)
+			}
+		}
+		if len(fake.calls) != 0 {
+			t.Errorf("calls %q", fake.order())
+		}
+	})
+
 	t.Run("force keeps the old content until done", func(t *testing.T) {
 		fake := f.databases(map[string]*fakeDatabase{"demo": odooDatabase("18.0.1.3")})
 		dir := t.TempDir()

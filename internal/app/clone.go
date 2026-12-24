@@ -39,11 +39,13 @@ type CloneDatabaseRequest struct {
 }
 
 type CloneDatabaseResult struct {
-	Environment string                     `yaml:"environment" json:"environment"`
-	Source      string                     `yaml:"source" json:"source"`
-	Target      string                     `yaml:"target" json:"target"`
-	Series      string                     `yaml:"series" json:"series"`
-	URL         string                     `yaml:"url,omitempty" json:"url,omitempty"`
+	Environment string `yaml:"environment" json:"environment"`
+	Source      string `yaml:"source" json:"source"`
+	Target      string `yaml:"target" json:"target"`
+	Series      string `yaml:"series" json:"series"`
+	URL         string `yaml:"url,omitempty" json:"url,omitempty"`
+	// Neutralized is the state of the copy: its source may already have
+	// been neutralized.
 	Neutralized bool                       `yaml:"neutralized" json:"neutralized"`
 	Preferences config.ResolvedPreferences `yaml:"-" json:"-"`
 }
@@ -212,7 +214,9 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 	var report adaptReport
 	var log string
 	err = run.phase(ctx, StepAdapt, ResourceDatabase, target, func(*meter) (err error) {
-		report, log, err = b.runAdaptHelper(ctx, odoo, target, neutralize, true)
+		if report, log, err = b.runAdaptHelper(ctx, odoo, target, neutralize, true); err == nil {
+			neutralized, err = b.databaseNeutralized(ctx, pg, target)
+		}
 		return err
 	})
 	if err != nil {
@@ -235,11 +239,11 @@ func (s WorkspaceService) cloneDataset(ctx context.Context, b boundEnvironment, 
 	}
 	if err := b.writeRecord(ctx, odoo, target, record); err != nil {
 		run.finish(ctx, err)
-		return series, report.Neutralized, WithHint(fmt.Errorf("database %q was cloned, but its record could not be written: %w", target, err),
+		return series, neutralized, WithHint(fmt.Errorf("database %q was cloned, but its record could not be written: %w", target, err),
 			"db list will show its provenance as unknown")
 	}
 	run.finishAs(OutcomeDone)
-	return series, report.Neutralized, nil
+	return series, neutralized, nil
 }
 
 // notReopened adds a failed reopening of source to err, with the remedy.

@@ -4,6 +4,7 @@ import (
 	"github.com/remyz17/odooboat/internal/app"
 	"github.com/spf13/cobra"
 	"path/filepath"
+	"strings"
 )
 
 // newDBCommand groups the dataset commands (ADR 0012 §13): Odoo developers
@@ -93,6 +94,9 @@ func newDBCreateCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
 				odooArgs = args[dash:]
 			}
+			for i, m := range opts.Modules {
+				opts.Modules[i] = strings.TrimSpace(m) // -i "sale, stock"
+			}
 			result, err := deps.datasets().CreateDatabase(cmd.Context(), app.CreateDatabaseRequest{
 				Selector: global.selector(cmd, deps), Name: args[0], Options: opts, OdooArgs: odooArgs,
 				Wait: lockWait, Reporter: global.reporter(),
@@ -119,9 +123,10 @@ func newDBCloneCommand(deps Dependencies, global *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "clone SOURCE TARGET",
 		Short: "Copy a database of the running environment, with its filestore, under a new name",
-		Long: "Copy a database and its filestore. The source is closed to connections during\n" +
-			"the copy, then reopened. The copy gets a new database.secret, database.uuid,\n" +
-			"database.create_date and web.base.url, and stays hidden from Odoo until then.\n" +
+		Long: "Copy a database and its filestore. The source is closed during the copy: its open\n" +
+			"sessions are ended, so its users are interrupted, and it is reopened afterwards.\n" +
+			"The copy gets a new database.secret, database.uuid, database.create_date and\n" +
+			"web.base.url, and stays hidden from Odoo until it has them.\n" +
 			"--neutralize runs Odoo's neutralization on the copy. An interrupted clone leaves\n" +
 			"the copy in preparation, for odooboat db drop TARGET.",
 		Args: exactArgs(2, "the source and target database names"),

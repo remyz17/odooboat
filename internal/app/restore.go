@@ -289,6 +289,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 			ErrIncompatibleData, series, b.cfg.EnvironmentName, b.cfg.OdooVersion), "odooboat does not migrate datasets between series"))
 	}
 	result.Series = series
+	ranNeutralize := false
 	if neutralize, reset := !req.NoNeutralize, !req.KeepIdentity; neutralize || reset {
 		var report adaptReport
 		var log string
@@ -303,7 +304,10 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 			}
 			return err
 		}
-		result.Neutralized = report.Neutralized
+		ranNeutralize = report.Neutralized
+	}
+	if result.Neutralized, err = b.databaseNeutralized(ctx, pg, tmp); err != nil {
+		return fail(err)
 	}
 
 	// From here on, the restored data is never removed by failure handling,
@@ -349,7 +353,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	}
 	record := datasetRecord{Schema: 1, Origin: recordOrigin{Kind: "restored", Source: result.Source, Time: time.Now().UTC()},
 		Odooboat: s.version, Series: series, Formats: plan.formats}
-	if result.Neutralized {
+	if ranNeutralize {
 		record.Neutralized = &recordNeutralized{Time: record.Origin.Time}
 	}
 	if err := b.writeRecord(ctx, odoo, req.Name, record); err != nil {
