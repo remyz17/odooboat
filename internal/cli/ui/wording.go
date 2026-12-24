@@ -11,7 +11,8 @@ import (
 // Wording shared by the progress renderers, so plain and tty cannot drift.
 
 // shortRef shortens the digest of an image reference, and a tag that is a
-// full hash, to 12 characters.
+// full hash, to 12 characters. Only for progress: Docker accepts neither, so
+// results show references whole.
 func shortRef(ref string) string {
 	return hashTag.ReplaceAllString(digest.ReplaceAllString(ref, "@sha256:$1"), ":$1")
 }

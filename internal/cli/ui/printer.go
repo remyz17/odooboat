@@ -131,27 +131,29 @@ func (p *Printer) Warnings(messages []string) {
 	}
 }
 
-// shortID is the length identifiers and digests are cut to.
+// shortID is the length that commits and image IDs are cut to: Git and
+// Docker accept them so.
 const shortID = 12
 
-// ID drops a "sha256:" prefix and keeps the first 12 characters.
+var hexID = regexp.MustCompile(`^[0-9a-f]+$`)
+
+// ID drops a "sha256:" prefix and keeps the first 12 characters of a
+// hexadecimal value. Any other identifier, such as a UUID, stays whole:
+// nothing accepts a part of it.
 func (p *Printer) ID(id string) string {
 	id = strings.TrimPrefix(id, "sha256:")
-	if len(id) > shortID {
+	if len(id) > shortID && hexID.MatchString(id) {
 		return id[:shortID]
 	}
 	return id
 }
 
+// Used by shortRef.
 var (
 	digest = regexp.MustCompile(`@sha256:([0-9a-f]{12})[0-9a-f]*`)
 	// hashTag is a tag that is a full sha256, as identity tags are.
 	hashTag = regexp.MustCompile(`:([0-9a-f]{12})[0-9a-f]{52}$`)
 )
-
-// Ref shortens the digest of an image reference, and a tag that is a full
-// hash, to 12 characters.
-func (p *Printer) Ref(ref string) string { return shortRef(ref) }
 
 // Path shows paths under the home directory with ~.
 func (p *Printer) Path(path string) string {

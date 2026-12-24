@@ -146,8 +146,8 @@ func (u upText) RenderText(p *ui.Printer) error {
 	}
 	rows := [][]string{
 		{"url", u.URL},
-		{"odoo image", built, p.Ref(u.Odoo.Image)},
-		{"postgres image", pulled, p.Ref(u.Postgres.Image)},
+		{"odoo image", built, u.Odoo.Image},
+		{"postgres image", pulled, u.Postgres.Image},
 	}
 	rows = append(rows, resourceRows(p, u.Resources, actionWord)...)
 	if d := u.Database; d != nil {
