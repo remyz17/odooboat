@@ -1,0 +1,30 @@
+name: macOS
+
+# GitHub often has no free macOS runner and cancels the job after 15 minutes,
+# without running a step. So it does not run on pull requests, where it would
+# hide a real failure. "Run workflow" starts it on any branch.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the latest commit of a branch waits for a runner.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -race ./...
+      - run: go vet ./...
+      - run: go vet -tags integration ./...
