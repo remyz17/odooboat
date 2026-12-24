@@ -31,6 +31,8 @@ jobs:
       - name: Check dependency direction
         shell: bash
         run: |
+          # grep -q reads from a variable: in a pipe it stops at the first match,
+          # which can kill go list and make the whole pipe look like no match.
           cli_imports="$(go list -f '{{join .Imports "\n"}}' ./internal/cli)"
           if grep -Eq 'internal/(workspace|state)' <<<"$cli_imports"; then
             echo "CLI must depend on workspace state only through internal/app"
@@ -48,7 +50,8 @@ jobs:
             echo "internal/runtime must not import its adapters"
             exit 1
           fi
-          if go list -deps ./internal/app ./internal/cli | grep -q 'github.com/moby/moby'; then
+          deps="$(go list -deps ./internal/app ./internal/cli)"
+          if grep -q 'github.com/moby/moby' <<<"$deps"; then
             echo "Application and CLI packages must not depend on the Moby SDK"
             exit 1
           fi
@@ -63,15 +66,18 @@ jobs:
             echo "The images package must only embed files"
             exit 1
           fi
-          if go list -deps ./internal/envimage ./internal/envspec ./internal/source/... | grep -qE '/internal/runtime/[a-z]+$|github.com/moby/moby'; then
+          deps="$(go list -deps ./internal/envimage ./internal/envspec ./internal/source/...)"
+          if grep -qE '/internal/runtime/[a-z]+$|github.com/moby/moby' <<<"$deps"; then
             echo "Image and environment planning, and source acquisition, must not depend on a runtime adapter"
             exit 1
           fi
-          if go list -deps ./internal/dataset/... | grep -qE '/internal/runtime|github.com/moby/moby'; then
+          deps="$(go list -deps ./internal/dataset/...)"
+          if grep -qE '/internal/runtime|github.com/moby/moby' <<<"$deps"; then
             echo "Dataset archive handling must not depend on runtime types (ADR 0012 §13)"
             exit 1
           fi
-          if go list -deps ./images/ci | grep -qE '/internal/runtime/[a-z]+$|github.com/moby/moby'; then
+          deps="$(go list -deps ./images/ci)"
+          if grep -qE '/internal/runtime/[a-z]+$|github.com/moby/moby' <<<"$deps"; then
             echo "images/ci must read image inspection from stdin, not through a runtime adapter"
             exit 1
           fi
@@ -87,7 +93,8 @@ jobs:
             echo "lipgloss and x/ansi must remain inside internal/cli/ui"
             exit 1
           fi
-          if go list -deps ./internal/app ./internal/cli | grep -q '/internal/runtime/docker$'; then
+          deps="$(go list -deps ./internal/app ./internal/cli)"
+          if grep -q '/internal/runtime/docker$' <<<"$deps"; then
             echo "Application and CLI packages must reach runtimes only through internal/runtime"
             exit 1
           fi
