@@ -141,10 +141,7 @@ func TestEmbeddedSeriesFloors(t *testing.T) {
 		if entry.DefaultPython != python || entry.DefaultPostgres != 16 {
 			t.Errorf("%s defaults = %s/%d, want %s/16", series, entry.DefaultPython, entry.DefaultPostgres, python)
 		}
-		wantExtra := []string(nil)
-		if series == "16.0" {
-			wantExtra = []string{"setuptools<81"}
-		}
+		wantExtra := map[string][]string{"16.0": {"setuptools<81"}, "20.0": {"markdown2"}}[series]
 		if !reflect.DeepEqual(entry.ExtraPackages, wantExtra) {
 			t.Errorf("%s extra packages = %#v, want %#v", series, entry.ExtraPackages, wantExtra)
 		}
