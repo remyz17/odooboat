@@ -115,10 +115,9 @@ func (b boundEnvironment) database(ctx context.Context, requested string, mainte
 	case maintenanceOK:
 		return maintenanceDatabase, nil
 	}
-	where := "the database manager at /web/database/manager"
-	if odoo, err := b.running(ctx, runtime.RoleOdoo); err == nil && odooURL(odoo) != "" {
-		where = "the database manager at " + odooURL(odoo) + "/web/database/manager"
+	if len(dbs) > 0 {
+		return "", WithHint(fmt.Errorf("%w: environment %q has no database ready to use", ErrDatabase, b.cfg.EnvironmentName), "odooboat db list")
 	}
 	return "", WithHint(fmt.Errorf("%w: environment %q has no database yet", ErrDatabase, b.cfg.EnvironmentName),
-		"create one with "+where)
+		"create one with odooboat db create NAME")
 }

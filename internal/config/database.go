@@ -20,6 +20,12 @@ var ReservedDatabasePrefixes = []string{"ob-test-", "ob-restore-", "odooboat_tem
 // ValidDatabaseName applies Odoo's name rule only; reserved prefixes pass.
 func ValidDatabaseName(name string) bool { return databaseNameRe.MatchString(name) }
 
+// SystemDatabase reports whether name is a database that PostgreSQL creates
+// in every cluster, which holds no dataset.
+func SystemDatabase(name string) bool {
+	return name == "postgres" || name == "template0" || name == "template1"
+}
+
 // ReservedDatabasePrefix returns the reserved prefix name starts with, or "".
 func ReservedDatabasePrefix(name string) string {
 	for _, prefix := range ReservedDatabasePrefixes {

@@ -83,6 +83,21 @@ func TestCloneDatabase(t *testing.T) {
 		}
 	})
 
+	t.Run("of a neutralized source", func(t *testing.T) {
+		dbs := cloneSource()
+		dbs["demo"].neutralized = true
+		fake := f.databases(dbs)
+		result, err := f.clone(context.Background(), "demo", "copy", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record map[string]any
+		json.Unmarshal([]byte(fake.recordContent["copy"]), &record)
+		if !result.Neutralized || fake.adaptRequests[0].neutralize || record["neutralized"] != nil {
+			t.Errorf("result %+v, adapt %+v, record %v: want the copy neutralized, though not by this clone", result, fake.adaptRequests, record)
+		}
+	})
+
 	t.Run("neutralize", func(t *testing.T) {
 		fake := f.databases(cloneSource())
 		result, err := f.clone(context.Background(), "demo", "copy", true)

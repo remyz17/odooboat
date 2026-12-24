@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -65,8 +66,10 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 	// replaces.
 	mode := os.FileMode(0o644)
 	dir := filepath.Dir(target)
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	if info, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) || err == nil && !info.IsDir() {
 		return result, fmt.Errorf("%w: directory %s does not exist", ErrDatabase, dir)
+	} else if err != nil {
+		return result, fmt.Errorf("%w: directory %s: %w", ErrDatabase, dir, withoutPath(err))
 	}
 	if info, err := os.Stat(target); err == nil {
 		if info.IsDir() {
@@ -77,6 +80,15 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 		}
 		mode = info.Mode().Perm()
 	}
+	// Created first: a directory that cannot be written fails before any work.
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".odooboat-*")
+	if err != nil {
+		return result, fmt.Errorf("%w: directory %s cannot be written: %w", ErrDatabase, dir, withoutPath(err))
+	}
+	defer func() {
+		tmp.Close()
+		os.Remove(tmp.Name()) // gone already after a success
+	}()
 
 	b, release, err := s.connectBound(ctx, req.Selector)
 	if err != nil {
@@ -118,17 +130,6 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 		return result, err
 	}
 
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".odooboat-*")
-	if err != nil {
-		return result, fmt.Errorf("%w: %w", ErrDatabase, err)
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			tmp.Close()
-			os.Remove(tmp.Name())
-		}
-	}()
 	z := archive.NewOdooZipWriter(tmp)
 	dump, err := z.Dump()
 	if err != nil {
@@ -178,14 +179,41 @@ func (s WorkspaceService) ExportDatabase(ctx context.Context, req ExportDatabase
 	if err := tmp.Close(); err != nil {
 		return result, err
 	}
-	if err := os.Rename(tmp.Name(), target); err != nil {
+	if err := placeFile(tmp.Name(), target, req.Force); errors.Is(err, fs.ErrExist) {
+		return result, WithHint(fmt.Errorf("%w: %s was created during the export, which was discarded", ErrConflict, req.File),
+			"export to another file, or add --force to overwrite it")
+	} else if err != nil {
 		return result, fmt.Errorf("%w: %w", ErrDatabase, err)
 	}
-	committed = true
 	if info, err := os.Stat(target); err == nil {
 		result.Size = info.Size()
 	}
 	return result, nil
+}
+
+// placeFile gives the finished file tmp the name target. Unless replace is
+// set, it never replaces a file, even one created a moment ago: a hard link
+// fails when its name exists. A file system without hard links gets a check
+// just before the rename.
+func placeFile(tmp, target string, replace bool) error {
+	if !replace {
+		err := os.Link(tmp, target)
+		if err == nil || errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if _, err := os.Lstat(target); err == nil {
+			return fs.ErrExist
+		}
+	}
+	return os.Rename(tmp, target)
+}
+
+// withoutPath drops the path of a file error whose message names it already.
+func withoutPath(err error) error {
+	if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
 }
 
 // readManifest asks the helper for Odoo's manifest of database name.

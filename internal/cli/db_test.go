@@ -119,7 +119,7 @@ func TestDBListCommand(t *testing.T) {
 
 	empty := app.DatabaseListResult{Environment: "default", URL: "http://127.0.0.1:5555", Databases: []app.DatasetInfo{}}
 	r = runDatasets(t, &fakeDatasets{list: empty}, nil, "", "db", "list")
-	if r.code != 0 || !strings.Contains(r.stdout, "no databases yet; create one with the database manager at http://127.0.0.1:5555/web/database/manager") {
+	if r.code != 0 || !strings.Contains(r.stdout, "no databases yet; create one with odooboat db create NAME") {
 		t.Fatalf("empty db list: exit %d, %q", r.code, r.stdout)
 	}
 
@@ -244,7 +244,7 @@ func TestDBDropCommand(t *testing.T) {
 
 func TestDBCreateCommand(t *testing.T) {
 	fake := &fakeDatasets{}
-	r := runDatasets(t, fake, nil, "", "db", "create", "demo", "-i", "sale,stock", "-i", "crm", "--demo", "--country", "BE",
+	r := runDatasets(t, fake, nil, "", "db", "create", "demo", "-i", "sale, stock", "-i", " crm", "--demo", "--country", "BE",
 		"--password", "hunter2", "--", "--log-level=debug")
 	if r.code != 0 || len(fake.creates) != 1 {
 		t.Fatalf("db create: exit %d, stderr %q", r.code, r.stderr)
@@ -298,6 +298,11 @@ func TestDBListWarnings(t *testing.T) {
 	r := runDatasets(t, &fakeDatasets{list: listed}, nil, "", "db", "list")
 	if r.code != 0 || !strings.Contains(r.stdout+r.stderr, "dataset records could not be read; provenance is unknown") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	listed.Databases = nil
+	r = runDatasets(t, &fakeDatasets{list: listed}, nil, "", "db", "list")
+	if r.code != 0 || !strings.Contains(r.stdout, "no databases yet") || !strings.Contains(r.stdout+r.stderr, "provenance is unknown") {
+		t.Fatalf("without databases: exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
 	}
 }
 

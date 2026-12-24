@@ -189,6 +189,17 @@ func (b boundEnvironment) databaseSeries(ctx context.Context, pg runtime.Contain
 	return seriesOf(strings.TrimSpace(out)), nil
 }
 
+const neutralizedScript = `SELECT EXISTS (SELECT 1 FROM ir_config_parameter
+WHERE key = 'database.is_neutralized' AND lower(value) = 'true');
+`
+
+// databaseNeutralized reads whether database db is neutralized, by whichever
+// command or tool: Odoo marks it in the database.
+func (b boundEnvironment) databaseNeutralized(ctx context.Context, pg runtime.ContainerInfo, db string) (bool, error) {
+	out, err := b.runSQL(ctx, pg, db, neutralizedScript, nil)
+	return strings.TrimSpace(out) == "t", err
+}
+
 // checkSeries refuses a database that is not Odoo's or belongs to another
 // series, before Odoo runs on it (ADR 0012 §4).
 func (b boundEnvironment) checkSeries(ctx context.Context, db string) error {
@@ -268,7 +279,12 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 	if err != nil {
 		return result, err
 	}
-	chosen, _ := defaultDatabase(b.cfg.Database.Name, dbs)
+	configured := b.cfg.Database.Name
+	chosen, _ := defaultDatabase(configured, dbs)
+	if configured != "" && chosen == "" {
+		result.Warnings = append(result.Warnings, fmt.Sprintf(
+			"database.name is %q, which does not exist; create it with: odooboat db create %s", configured, configured))
+	}
 	for _, d := range dbs {
 		info := DatasetInfo{Name: d.Name, State: datasetState(d), Default: d.Name == chosen}
 		if info.State == DatasetClosed {
@@ -284,8 +300,13 @@ func (s WorkspaceService) ListDatabases(ctx context.Context, req DatabaseListReq
 			info.Origin = &DatasetOrigin{Kind: r.Origin.Kind, Time: r.Origin.Time}
 		}
 		if d.AllowConnections {
-			if info.Series, err = b.databaseSeries(ctx, pg, d.Name); err != nil {
-				return result, err
+			info.Series, err = b.databaseSeries(ctx, pg, d.Name)
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if err != nil {
+				// The other databases are still worth listing.
+				result.Warnings = append(result.Warnings, fmt.Sprintf("the series of database %q could not be read: %v", d.Name, err))
 			}
 		}
 		result.Databases = append(result.Databases, info)

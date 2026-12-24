@@ -182,13 +182,17 @@ func (s WorkspaceService) CreateDatabase(ctx context.Context, req CreateDatabase
 }
 
 // validDatasetName applies Odoo's rule and refuses reserved prefixes, which
-// name throwaway and in-progress datasets.
+// name throwaway and in-progress datasets, and PostgreSQL's own databases,
+// which db list hides.
 func validDatasetName(name string) error {
 	if !config.ValidDatabaseName(name) {
 		return fmt.Errorf("%w: %q is not a valid database name; Odoo's rule is %s", ErrDatabase, name, config.DatabaseNameRule)
 	}
 	if prefix := config.ReservedDatabasePrefix(name); prefix != "" {
 		return fmt.Errorf("%w: %q starts with the reserved prefix %q", ErrDatabase, name, prefix)
+	}
+	if config.SystemDatabase(name) {
+		return WithHint(fmt.Errorf("%w: %q is a database of PostgreSQL itself", ErrDatabase, name), "choose another name")
 	}
 	return nil
 }
