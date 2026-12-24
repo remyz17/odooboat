@@ -87,6 +87,9 @@ series:
   #   (3, 14). 3.13 is left out until a base image passes the helper suite on
   #   it.
   # - postgres: odoo/release.py MIN_PG_VERSION = 16.
+  # - extraPackages, checked 2026-12-24: addons/mail/controllers/attachment.py
+  #   renders Markdown attachments with markdown2. requirements.txt does not
+  #   list it; without it, every registry load logs a warning.
   "20.0":
     distro: debian-bookworm
     python:
@@ -98,3 +101,4 @@ series:
     wkhtmltopdf:
       version: "0.12.6.1-3"
       build: bookworm
+    extraPackages: ["markdown2"]
