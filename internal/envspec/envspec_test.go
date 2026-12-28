@@ -270,3 +270,22 @@ func TestTemplateFor(t *testing.T) {
 		}
 	}
 }
+
+// Odoo 20.0 no longer checks a pooled connection before using it: one the
+// server ended, as db clone does, fails the request and logs the user out.
+func TestOdooForgetsIdleConnections(t *testing.T) {
+	for series, want := range map[string][]string{
+		"16.0": nil, "17.0": nil, "18.0": nil, "19.0": nil,
+		"20.0": {"ODOO_DB_MAX_IDLE_TIMEOUT=1"},
+	} {
+		in := inputs()
+		in.Config.OdooVersion = series
+		d, err := New(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(d.Odoo.Spec.Env, want) {
+			t.Errorf("%s: env = %q, want %q", series, d.Odoo.Spec.Env, want)
+		}
+	}
+}
