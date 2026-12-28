@@ -202,6 +202,7 @@ func New(in Inputs) (Desired, error) {
 	}
 	odoo := runtime.ContainerSpec{
 		Name: odooName, Image: in.Images.Odoo, Network: d.Network.Name,
+		Env:    odooEnv(cfg.OdooVersion),
 		Cmd:    []string{"odoo", "--config", path.Join(RunDir, ConfFile)},
 		Mounts: []runtime.Mount{{Kind: runtime.MountVolume, Source: odooData, Target: DataDir}},
 		Ports:  []runtime.PortBinding{{ContainerPort: HTTPPort, HostIP: HostAddress, HostPort: cfg.HTTPPort}},
@@ -228,6 +229,22 @@ func New(in Inputs) (Desired, error) {
 		}
 	}
 	return d, nil
+}
+
+// odooEnv is the environment of the Odoo container.
+//
+// Up to 19.0, Odoo checks a pooled database connection before using it. From
+// 20.0 on, it does not: a request given a connection the server has ended
+// fails and logs the user out, once per connection. db clone ends the
+// source's sessions, and a restart of PostgreSQL ends them all. Odoo drops
+// the connections idle for longer than this timeout, 10 minutes by default,
+// so one second leaves none to reuse. Connections in steady use are kept.
+func odooEnv(series string) []string {
+	switch series {
+	case "16.0", "17.0", "18.0", "19.0":
+		return nil
+	}
+	return []string{"ODOO_DB_MAX_IDLE_TIMEOUT=1"}
 }
 
 // ownershipLabels are the labels of a resource of this environment, created
