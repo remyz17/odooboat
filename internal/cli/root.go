@@ -14,9 +14,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// TODO move it to build-time ldflags
-var Version = "dev"
-
 // Process exit codes.
 const (
 	ExitOK      = 0
@@ -228,7 +225,7 @@ func NewRootCommand(deps Dependencies) *cobra.Command {
 		Use:           "odooboat",
 		Short:         "Manage Odoo development environments",
 		Long:          "Odooboat manages reproducible Odoo development environments from a committed project definition.",
-		Version:       Version,
+		Version:       Version(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          noSubcommand,
