@@ -38,3 +38,6 @@ spikes/
 
 # Python bytecode
 __pycache__/
+
+# GoReleaser output
+/dist/

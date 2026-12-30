@@ -1,0 +1,56 @@
+# Release binaries (ADR 0016). Run by .github/workflows/release.yml on a tag.
+# Try it locally: goreleaser release --snapshot --clean
+version: 2
+
+project_name: odooboat
+
+builds:
+  - main: ./cmd/odooboat
+    binary: odooboat
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/remyz17/odooboat/internal/cli.releaseVersion={{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  use: github
+  sort: asc
+  groups:
+    - title: Features
+      regexp: '^.*?feat(\(.+\))?!?:.+$'
+      order: 0
+    - title: Fixes
+      regexp: '^.*?fix(\(.+\))?!?:.+$'
+      order: 1
+    - title: Images
+      regexp: '^.*?images:.+$'
+      order: 2
+    - title: Other changes
+      order: 999
+  filters:
+    exclude:
+      - '^.*?(ci|test|docs|chore|refactor)(\(.+\))?:.+$'
+
+release:
+  # A tag with a suffix, such as v0.1.0-alpha.1, is published as a pre-release.
+  prerelease: auto
+  footer: |
+    Base images of this release: [images/bases.yaml](https://github.com/remyz17/odooboat/blob/{{ .Tag }}/images/bases.yaml).
+    If they changed since your version, the next `odooboat up` needs `--pull`.
