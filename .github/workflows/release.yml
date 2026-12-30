@@ -1,0 +1,69 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 on a commit of main publishes a release
+# (ADR 0016). The tag is refused when images/bases.yaml does not match the
+# image sources of its commit. Pull requests that change the release files
+# check everything and build the binaries without publishing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/check-bases.sh
+      - .goreleaser.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check the tag
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$GITHUB_REF_NAME is not a version such as v0.1.0 or v0.1.0-alpha.1"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+      - name: Check the base images
+        run: .github/scripts/check-bases.sh
+      - run: go test ./...
+
+  binaries:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # GoReleaser reads the history to write the release notes.
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          # A release is not built from a cache other workflows can write.
+          cache: false
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2.20"
+          args: release --clean ${{ github.event_name == 'pull_request' && '--snapshot' || '' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
