@@ -1,7 +1,7 @@
 name: Release
 
 # Pushing a tag such as v0.1.0 on a commit of main publishes a release
-# (ADR 0016). The tag is refused when images/bases.yaml does not match the
+# (ADR 0017). The tag is refused when images/bases.yaml does not match the
 # image sources of its commit. Pull requests that change the release files
 # check everything and build the binaries without publishing.
 on:

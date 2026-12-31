@@ -1,4 +1,4 @@
-# Release binaries (ADR 0016). Run by .github/workflows/release.yml on a tag.
+# Release binaries (ADR 0017). Run by .github/workflows/release.yml on a tag.
 # Try it locally: goreleaser release --snapshot --clean
 version: 2
 
