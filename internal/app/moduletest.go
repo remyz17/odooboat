@@ -360,7 +360,8 @@ func applyTestReport(result *ModuleTestResult, out jobOutput, tags string) (bool
 	}
 	switch {
 	case report.Error != nil:
-		return !report.Unfinished, fmt.Errorf("%w: module test failed: %s: %s", ErrModule, report.Error.Type, report.Error.Message)
+		return !report.Unfinished, withVectorHint(
+			fmt.Errorf("%w: module test failed: %s: %s", ErrModule, report.Error.Type, report.Error.Message), report.Error)
 	case len(report.Problems) > 0:
 		return !report.Unfinished, fmt.Errorf("%w: %s", ErrModule, strings.Join(report.Problems, "; "))
 	case len(report.Failures) > 0:

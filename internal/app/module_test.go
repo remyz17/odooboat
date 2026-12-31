@@ -287,6 +287,29 @@ func TestModuleUpdateFailed(t *testing.T) {
 	}
 }
 
+const vectorHint = `add "vector" to postgresExtensions and run odooboat up; a database made before that gets it from odooboat db export, then odooboat db restore --replace`
+
+// vectorErrors are how a module that needs vector fails, and one that does not.
+var vectorErrors = []struct{ kind, message, hint string }{
+	{"InsufficientPrivilege", `permission denied to create extension "vector"`, vectorHint},
+	{"UserError", "PostgreSQL extension 'vector' is required to enable RAG for AI agents.", vectorHint},
+	{"InsufficientPrivilege", `permission denied to create extension "postgis"`, ""},
+	{"ParseError", "bad vector field", ""},
+}
+
+func TestModuleInstallVectorHint(t *testing.T) {
+	for _, tc := range vectorErrors {
+		f := newModuleFixture(t)
+		f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) {
+			return moduleReport(false, nil, nil, map[string]any{"type": tc.kind, "message": tc.message, "traceback": "tb"}), "", 1
+		}
+		_, err := f.run(context.Background(), ModuleActionInstall, "demo", "stock")
+		if !errors.Is(err, ErrModule) || !strings.HasSuffix(err.Error(), "module install failed: "+tc.kind+": "+tc.message) || Hint(err) != tc.hint {
+			t.Errorf("err = %v (hint %q), want the hint %q", err, Hint(err), tc.hint)
+		}
+	}
+}
+
 func TestModuleUpdateNoResult(t *testing.T) {
 	f := newModuleFixture(t)
 	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) { return "", "Killed\n", 137 }
