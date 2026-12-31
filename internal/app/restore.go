@@ -252,11 +252,11 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		}
 		return fail(err)
 	}
-	if err := b.prepareDatabase(ctx, pg, tmp, tmp, preparedExtensions(b.cfg.Postgres, extensions)); err != nil {
+	if err := b.prepareDatabase(ctx, pg, tmp, tmp, preparedExtensions(b.cfg.Postgres, extensions, b.cfg.PostgresExtensions)); err != nil {
 		return fail(err)
 	}
 	err = run.phase(ctx, StepLoad, ResourceDatabase, req.Name, func(m *meter) error {
-		if err := b.loadDatabase(ctx, pg, tmp, plan.db, m); err != nil {
+		if err := b.loadDatabase(ctx, pg, tmp, plan.db, extensions, m); err != nil {
 			return err
 		}
 		if _, err := b.runSQL(ctx, pg, tmp, reassignScript, map[string]string{"loader": tmp, "odoo": envspec.PostgresUser}); err != nil {
@@ -378,12 +378,17 @@ func restoreSource(req RestoreDatabaseRequest) string {
 // loading it may not create (ADR 0015 §3). On PostgreSQL 12 the extensions
 // are created before the load, when only the public schema exists.
 func refuseExtensions(major int, extensions []archive.Extension) error {
-	refused := archive.RefusedExtensions(extensions)
+	refused := archive.RefusedExtensions(major, extensions)
 	if len(refused) == 0 {
 		for _, e := range extensions {
 			if major < 13 && e.Name != "plpgsql" && e.Schema != "public" {
 				return WithHint(fmt.Errorf("%w: the backup has the PostgreSQL extension %s in schema %q; on PostgreSQL %d, only the public schema is supported",
 					ErrIncompatibleData, e.Name, e.Schema, major), "configure PostgreSQL 13 or later")
+			}
+			// Its tables name the schema of vector's type (ADR 0016 §4).
+			if e.Name == config.ExtensionVector && e.Schema != "public" {
+				return WithHint(fmt.Errorf("%w: the backup has the PostgreSQL extension vector in schema %q; only the public schema is supported",
+					ErrIncompatibleData, e.Schema), "run ALTER EXTENSION vector SET SCHEMA public in the source database, then make the backup again")
 			}
 		}
 		return nil
@@ -401,9 +406,11 @@ func refuseExtensions(major int, extensions []archive.Extension) error {
 // as Odoo does, unless the backup has it in another schema, which its
 // indexes then name; unaccent only when the backup has it, because its presence
 // changes how Odoo searches, and because pg_dump does not keep the change
-// Odoo makes to its function. The loader creates the others, except on
-// PostgreSQL 12, which lets no limited role create one.
-func preparedExtensions(major int, backup []archive.Extension) []string {
+// Odoo makes to its function; vector when the backup has it or the project asks
+// for it, because only a superuser may create it (ADR 0016 §3). The loader
+// creates the others, except on PostgreSQL 12, which lets no limited role
+// create one.
+func preparedExtensions(major int, backup []archive.Extension, requested []string) []string {
 	var names []string
 	if !slices.ContainsFunc(backup, func(e archive.Extension) bool { return e.Name == "pg_trgm" && e.Schema != "public" }) {
 		names = append(names, "pg_trgm")
@@ -416,7 +423,14 @@ func preparedExtensions(major int, backup []archive.Extension) []string {
 			names = append(names, e.Name)
 		}
 	}
+	if slices.Contains(requested, config.ExtensionVector) || hasVector(backup) {
+		names = append(names, config.ExtensionVector)
+	}
 	return names
+}
+
+func hasVector(backup []archive.Extension) bool {
+	return slices.ContainsFunc(backup, func(e archive.Extension) bool { return e.Name == config.ExtensionVector })
 }
 
 // backupExtensions lists the extensions the database part creates. Only
@@ -487,9 +501,10 @@ func copyFile(path string, m *meter) func(io.Writer) error {
 }
 
 // loadDatabase streams the database part into tmp, in the postgres
-// container, as the role made for this load, which has the same name. m
-// counts what is read of the backup.
-func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database, m *meter) error {
+// container, as the role made for this load, which has the same name.
+// extensions are those of the backup; m counts what is read of it.
+func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.ContainerInfo, tmp string, db archive.Database,
+	extensions []archive.Extension, m *meter) error {
 	var cmd []string
 	var produce func(io.Writer) error
 	switch db.Format {
@@ -515,12 +530,14 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 				return err
 			}
 			m.expect(z.DumpSize())
-			return archive.FilterRestrict(w, io.TeeReader(r, m))
+			return archive.FilterDump(w, io.TeeReader(r, m))
 		}
 	case archive.PgCustom:
 		cmd = []string{"pg_restore", "-U", tmp, "--no-owner", "--no-acl", "--exit-on-error"}
-		if b.cfg.Postgres < 13 {
-			// Only an extension's owner, there the superuser, comments on it.
+		if b.cfg.Postgres < 13 || hasVector(extensions) {
+			// Only an extension's owner comments on it: the superuser, for all
+			// of them on 12 and for vector everywhere. pg_restore cannot skip
+			// one comment, so those of the tables are lost too.
 			cmd = append(cmd, "--no-comments")
 		}
 		cmd = append(cmd, "-d", connectTo(tmp))

@@ -46,10 +46,17 @@ func TestExtensionsStopsAtTheFirstTable(t *testing.T) {
 
 func TestRefusedExtensions(t *testing.T) {
 	exts := []Extension{{"pg_trgm", "public"}, {"pg_stat_statements", "public"}, {"uuid-ossp", "public"}, {"plpgsql", "pg_catalog"}, {"postgis", "tools"}}
-	if got := RefusedExtensions(exts); !slices.Equal(got, []string{"pg_stat_statements", "postgis"}) {
+	if got := RefusedExtensions(16, exts); !slices.Equal(got, []string{"pg_stat_statements", "postgis"}) {
 		t.Fatalf("got %v", got)
 	}
-	if got := RefusedExtensions(exts[:1]); len(got) != 0 {
+	if got := RefusedExtensions(16, exts[:1]); len(got) != 0 {
 		t.Fatalf("got %v", got)
+	}
+	// The server image has pgvector from 13 on (ADR 0016 §1).
+	vector := []Extension{{"vector", "public"}}
+	for major, want := range map[int][]string{12: {"vector"}, 13: nil, 17: nil} {
+		if got := RefusedExtensions(major, vector); !slices.Equal(got, want) {
+			t.Errorf("vector on %d: got %v, want %v", major, got, want)
+		}
 	}
 }

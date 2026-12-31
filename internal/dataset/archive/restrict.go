@@ -13,38 +13,30 @@ import (
 var (
 	restrictLine   = regexp.MustCompile(`^\\restrict \S+$`)
 	unrestrictLine = regexp.MustCompile(`^\\unrestrict \S+$`)
+	// vectorCommentLine is the whole statement, so a comment of several lines
+	// is never cut.
+	vectorCommentLine = regexp.MustCompile(`^COMMENT ON EXTENSION ` + vectorExtension + ` IS '(?:[^']|'')*';$`)
 )
 
-// FilterRestrict streams a plain SQL dump, dropping only pg_dump's own
-// restriction (ADR 0012 A2.4): a \restrict line before the first line that
-// is neither empty nor a -- comment, and a \unrestrict line that is the
-// last non-empty line. Anywhere else, such a line is data, for example a
-// COPY row starting with an escaped carriage return, and passes unchanged.
-func FilterRestrict(dst io.Writer, src io.Reader) error {
+// FilterDump streams a plain SQL dump, dropping only what must not run:
+//
+//   - pg_dump's own restriction (ADR 0012 A2.4): a \restrict line before the
+//     first line that is neither empty nor a -- comment, and a \unrestrict line
+//     that is the last non-empty line;
+//   - the first comment on the extension vector before the first table, which
+//     only the extension's owner, the superuser, may write (ADR 0016 §4).
+//
+// Anywhere else, such a line is data, for example a COPY row starting with an
+// escaped carriage return, and passes unchanged.
+func FilterDump(dst io.Writer, src io.Reader) error {
 	r := bufio.NewReaderSize(src, 64<<10)
-	header, dropped := true, false
-	// pending holds a \unrestrict candidate and the blank lines after it,
-	// until a later non-empty line shows it was not the last.
-	var pending, blanks []byte
-	flush := func() error {
-		if pending == nil {
-			return nil
-		}
-		if _, err := dst.Write(pending); err != nil {
-			return err
-		}
-		if _, err := dst.Write(blanks); err != nil {
-			return err
-		}
-		pending, blanks = nil, blanks[:0]
-		return nil
-	}
+	f := dumpFilter{dst: dst, header: true, beforeTables: true}
 	for {
 		line, err := r.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			// A line this long is never a restrict line: stream it.
-			header = false
-			if ferr := flush(); ferr != nil {
+			// A line this long is never one to drop: stream it.
+			f.header = false
+			if ferr := f.flush(); ferr != nil {
 				return ferr
 			}
 			for errors.Is(err, bufio.ErrBufferFull) {
@@ -68,14 +60,14 @@ func FilterRestrict(dst io.Writer, src io.Reader) error {
 			return err
 		}
 		if len(line) > 0 {
-			if werr := handleLine(dst, line, &header, &dropped, &pending, &blanks, flush); werr != nil {
+			if werr := f.line(line); werr != nil {
 				return werr
 			}
 		}
 		if err == io.EOF {
 			// A held \unrestrict was the last non-empty line: drop it.
-			if pending != nil {
-				_, werr := dst.Write(blanks)
+			if f.pending != nil {
+				_, werr := dst.Write(f.blanks)
 				return werr
 			}
 			return nil
@@ -83,31 +75,63 @@ func FilterRestrict(dst io.Writer, src io.Reader) error {
 	}
 }
 
-func handleLine(dst io.Writer, line []byte, header, dropped *bool, pending, blanks *[]byte, flush func() error) error {
+type dumpFilter struct {
+	dst io.Writer
+	// header holds until the first statement, beforeTables until the first
+	// table or the dropped comment.
+	header, beforeTables bool
+	restrictDropped      bool
+	// pending holds a \unrestrict candidate and blanks the empty lines after
+	// it, until a later non-empty line shows it was not the last.
+	pending, blanks []byte
+}
+
+func (f *dumpFilter) flush() error {
+	if f.pending == nil {
+		return nil
+	}
+	if _, err := f.dst.Write(f.pending); err != nil {
+		return err
+	}
+	if _, err := f.dst.Write(f.blanks); err != nil {
+		return err
+	}
+	f.pending, f.blanks = nil, f.blanks[:0]
+	return nil
+}
+
+func (f *dumpFilter) line(line []byte) error {
 	text := bytes.TrimRight(line, "\r\n")
 	switch {
-	case *header && !*dropped && restrictLine.Match(text):
-		*dropped = true
+	case f.header && !f.restrictDropped && restrictLine.Match(text):
+		f.restrictDropped = true
 		return nil
 	case len(text) == 0:
-		if *pending != nil {
-			*blanks = append(*blanks, line...)
+		if f.pending != nil {
+			f.blanks = append(f.blanks, line...)
 			return nil
 		}
-		_, err := dst.Write(line)
+		_, err := f.dst.Write(line)
 		return err
 	}
 	if !bytes.HasPrefix(text, []byte("--")) {
-		*header = false
+		f.header = false
 	}
-	if err := flush(); err != nil {
+	if err := f.flush(); err != nil {
 		return err
 	}
+	if f.beforeTables {
+		dropped := vectorCommentLine.Match(text)
+		f.beforeTables = !dropped && !bytes.HasPrefix(text, createTable)
+		if dropped {
+			return nil
+		}
+	}
 	if unrestrictLine.Match(text) {
-		*pending = append([]byte(nil), line...)
+		f.pending = append([]byte(nil), line...)
 		return nil
 	}
-	_, err := dst.Write(line)
+	_, err := f.dst.Write(line)
 	return err
 }
 
