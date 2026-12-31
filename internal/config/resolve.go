@@ -214,6 +214,14 @@ func resolveSources(sources Sources, patch InvocationPatch) (Result, error) {
 	}
 	cfg.PythonPackages = packages.value
 
+	extensions := &listBuilder{prov: prov, field: FieldPostgresExtensions}
+	extensions.apply(&[]string{}, SourceRef{Kind: SourceDefault, Field: FieldPostgresExtensions})
+	extensions.apply(project.doc.Project.PostgresExtensions, projectRef.ref("project.postgresExtensions"))
+	if envOverlay != nil {
+		extensions.apply(envOverlay.PostgresExtensions, envRef.ref(envPrefix+".postgresExtensions"))
+	}
+	cfg.PostgresExtensions = extensions.value
+
 	// Keyed collections merge by name: a higher source may add an entry or
 	// override individual declared fields of an inherited one.
 	addons := newAddonMerger(prov)

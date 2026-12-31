@@ -289,3 +289,74 @@ func TestValidateHTTPPort(t *testing.T) {
 		})
 	}
 }
+
+func resolveExtensions(t *testing.T, env, project string) (Result, error) {
+	t.Helper()
+	dir := t.TempDir()
+	projectPath := filepath.Join(dir, ProjectFileName)
+	userPath := filepath.Join(dir, "user.yaml")
+	for path, content := range map[string]string{projectPath: project, userPath: validUserDocument} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return Resolve(Options{WorkingDir: dir, ProjectPath: projectPath, UserConfigPath: userPath, EnvironmentName: env})
+}
+
+const extensionsHeader = "schema: 1\nproject:\n  name: demo\n  odooVersion: \"16.0\"\n  runtimeConnection: local\n"
+
+func TestPostgresExtensions(t *testing.T) {
+	asked := extensionsHeader + "  postgresExtensions: [vector]\nenvironments:\n  plain: {}\n  none:\n    postgresExtensions: []\n"
+	silent := extensionsHeader + "environments:\n  own:\n    postgresExtensions: [vector]\n"
+	for _, tc := range []struct {
+		name, env, project string
+		want               []string
+	}{
+		{"inherited", "plain", asked, []string{"vector"}},
+		{"cleared", "none", asked, []string{}},
+		{"set by the environment", "own", silent, []string{"vector"}},
+		{"nothing set", DefaultEnvironment, silent, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := resolveExtensions(t, tc.env, tc.project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.Config.PostgresExtensions; !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("postgresExtensions = %#v, want %#v", got, tc.want)
+			}
+			want := "[" + strings.Join(tc.want, ", ") + "]"
+			if got, ok := result.Config.Lookup(FieldPostgresExtensions); !ok || got != want {
+				t.Errorf("lookup = %q, %v, want %q", got, ok, want)
+			}
+		})
+	}
+}
+
+func TestPostgresExtensionsRefused(t *testing.T) {
+	const (
+		unknown    = "PostgreSQL extension is not supported"
+		tooOld     = "vector needs PostgreSQL 13 or later"
+		tooOldHint = "set postgres to 13 or later, or remove vector from postgresExtensions"
+	)
+	versions := extensionsHeader + "  postgresExtensions: [vector]\nenvironments:\n  old:\n    postgres: 12\n  new:\n    postgres: 16\n"
+	for _, tc := range []struct{ name, env, project, want, hint string }{
+		{"unknown in the project", DefaultEnvironment, extensionsHeader + "  postgresExtensions: [postgis]\n", unknown, "supported: vector"},
+		{"unknown in an environment", DefaultEnvironment, extensionsHeader + "environments:\n  dev:\n    postgresExtensions: [postgis]\n", unknown, "supported: vector"},
+		{"PostgreSQL 12", "old", versions, tooOld, tooOldHint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := resolveExtensions(t, tc.env, tc.project)
+			if !errors.Is(err, ErrAuthored) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want ErrAuthored with %q", err, tc.want)
+			}
+			var field *FieldError
+			if !errors.As(err, &field) || field.Hint != tc.hint {
+				t.Errorf("error = %#v, want the hint %q", field, tc.hint)
+			}
+		})
+	}
+	if _, err := resolveExtensions(t, "new", versions); err != nil {
+		t.Errorf("PostgreSQL 16: %v", err)
+	}
+}
