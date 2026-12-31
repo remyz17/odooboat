@@ -27,12 +27,17 @@ const (
 // provenance use the resolved spelling.
 type FieldPath string
 
+// ExtensionVector is pgvector's extension, the only one a project may ask for
+// (ADR 0016 §2).
+const ExtensionVector = "vector"
+
 const (
 	FieldProjectName        FieldPath = "name"
 	FieldOdooVersion        FieldPath = "odooVersion"
 	FieldRuntimeConnection  FieldPath = "runtimeConnection"
 	FieldAddons             FieldPath = "addons"
 	FieldPythonPackages     FieldPath = "pythonPackages"
+	FieldPostgresExtensions FieldPath = "postgresExtensions"
 	FieldOdooMasterPassword FieldPath = "odoo.masterPassword"
 	FieldOdooOptions        FieldPath = "odoo.options"
 	FieldPreferencesOutput  FieldPath = "preferences.output"
@@ -95,17 +100,18 @@ type ProjectDocument struct {
 }
 
 type ProjectDefinition struct {
-	Name              string                 `yaml:"name"`
-	OdooVersion       string                 `yaml:"odooVersion"`
-	Python            *string                `yaml:"python"`
-	Postgres          *int                   `yaml:"postgres"`
-	AllowUnsupported  *[]string              `yaml:"allowUnsupported"`
-	BaseImage         *string                `yaml:"baseImage"`
-	RuntimeConnection string                 `yaml:"runtimeConnection"`
-	Addons            map[string]AddonSource `yaml:"addons"`
-	PythonPackages    *[]string              `yaml:"pythonPackages"`
-	Odoo              OdooSettings           `yaml:"odoo"`
-	Database          *DatabaseSettings      `yaml:"database"`
+	Name               string                 `yaml:"name"`
+	OdooVersion        string                 `yaml:"odooVersion"`
+	Python             *string                `yaml:"python"`
+	Postgres           *int                   `yaml:"postgres"`
+	AllowUnsupported   *[]string              `yaml:"allowUnsupported"`
+	BaseImage          *string                `yaml:"baseImage"`
+	RuntimeConnection  string                 `yaml:"runtimeConnection"`
+	Addons             map[string]AddonSource `yaml:"addons"`
+	PythonPackages     *[]string              `yaml:"pythonPackages"`
+	PostgresExtensions *[]string              `yaml:"postgresExtensions"`
+	Odoo               OdooSettings           `yaml:"odoo"`
+	Database           *DatabaseSettings      `yaml:"database"`
 }
 
 // AddonSource fields are optional so an overlay can override one field of an
@@ -167,16 +173,17 @@ type DatabaseCreate struct {
 }
 
 type EnvironmentOverlay struct {
-	OdooVersion       *string                `yaml:"odooVersion"`
-	Python            *string                `yaml:"python"`
-	Postgres          *int                   `yaml:"postgres"`
-	AllowUnsupported  *[]string              `yaml:"allowUnsupported"`
-	BaseImage         *string                `yaml:"baseImage"`
-	RuntimeConnection *string                `yaml:"runtimeConnection"`
-	Addons            map[string]AddonSource `yaml:"addons"`
-	PythonPackages    *[]string              `yaml:"pythonPackages"`
-	Odoo              *OdooSettings          `yaml:"odoo"`
-	Database          *DatabaseSettings      `yaml:"database"`
+	OdooVersion        *string                `yaml:"odooVersion"`
+	Python             *string                `yaml:"python"`
+	Postgres           *int                   `yaml:"postgres"`
+	AllowUnsupported   *[]string              `yaml:"allowUnsupported"`
+	BaseImage          *string                `yaml:"baseImage"`
+	RuntimeConnection  *string                `yaml:"runtimeConnection"`
+	Addons             map[string]AddonSource `yaml:"addons"`
+	PythonPackages     *[]string              `yaml:"pythonPackages"`
+	PostgresExtensions *[]string              `yaml:"postgresExtensions"`
+	Odoo               *OdooSettings          `yaml:"odoo"`
+	Database           *DatabaseSettings      `yaml:"database"`
 	// HTTPPort exists only per environment: one port shared by every
 	// environment of a project would collide as soon as two run.
 	HTTPPort *int `yaml:"httpPort"`
@@ -241,8 +248,11 @@ type ResolvedConfig struct {
 	RuntimeConnection ResolvedRuntimeConnection `yaml:"runtimeConnection" json:"runtimeConnection"`
 	Addons            []ResolvedAddon           `yaml:"addons" json:"addons"`
 	PythonPackages    []string                  `yaml:"pythonPackages" json:"pythonPackages"`
-	Odoo              ResolvedOdoo              `yaml:"odoo" json:"odoo"`
-	Database          ResolvedDatabase          `yaml:"database" json:"database"`
+	// PostgresExtensions lists the extensions new databases get besides the
+	// ones Odoo needs (ADR 0016 §2). Never nil.
+	PostgresExtensions []string         `yaml:"postgresExtensions" json:"postgresExtensions"`
+	Odoo               ResolvedOdoo     `yaml:"odoo" json:"odoo"`
+	Database           ResolvedDatabase `yaml:"database" json:"database"`
 	// HTTPPort is the host port Odoo is published on; 0 lets the engine
 	// choose (ADR 0009 A1).
 	HTTPPort    int                 `yaml:"httpPort,omitempty" json:"httpPort,omitempty"`
@@ -379,6 +389,8 @@ func (c ResolvedConfig) Lookup(field FieldPath) (string, bool) {
 		return c.RuntimeConnection.Name, true
 	case FieldPythonPackages:
 		return "[" + strings.Join(c.PythonPackages, ", ") + "]", true
+	case FieldPostgresExtensions:
+		return "[" + strings.Join(c.PostgresExtensions, ", ") + "]", true
 	case FieldAddons:
 		names := make([]string, 0, len(c.Addons))
 		for _, addon := range c.Addons {

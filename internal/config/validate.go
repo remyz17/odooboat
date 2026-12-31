@@ -116,6 +116,7 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 	validateAddons(c, ref, "project.addons", definition.Addons, true)
 	validateOdoo(c, ref, "project.odoo", &definition.Odoo)
 	validatePythonPackages(c, ref, "project.pythonPackages", definition.PythonPackages)
+	validatePostgresExtensions(c, ref, "project.postgresExtensions", definition.PostgresExtensions)
 	validateDatabase(c, ref, "project.database", definition.Database)
 
 	for _, env := range sortedKeys(doc.doc.Environments) {
@@ -136,6 +137,7 @@ func validateProjectDocument(doc *loaded[ProjectDocument]) error {
 		validateAddons(c, ref, prefix+".addons", overlay.Addons, false)
 		validateOdoo(c, ref, prefix+".odoo", overlay.Odoo)
 		validatePythonPackages(c, ref, prefix+".pythonPackages", overlay.PythonPackages)
+		validatePostgresExtensions(c, ref, prefix+".postgresExtensions", overlay.PostgresExtensions)
 		validateDatabase(c, ref, prefix+".database", overlay.Database)
 		validateHTTPPort(c, ref, prefix+".httpPort", overlay.HTTPPort)
 	}
@@ -165,6 +167,20 @@ func validatePythonPackages(c *collector, ref docRef, authored string, packages 
 			c.addField(ErrAuthored, FieldPythonPackages, ref.ref(authored),
 				"python package must be a name with optional extras and version specifiers", entry,
 				"URLs, pip options, and environment markers are not supported")
+		}
+	}
+}
+
+// validatePostgresExtensions accepts vector alone: any other extension needs its
+// files in the server image (ADR 0016 §2).
+func validatePostgresExtensions(c *collector, ref docRef, authored string, extensions *[]string) {
+	if extensions == nil {
+		return
+	}
+	for _, name := range *extensions {
+		if name != ExtensionVector {
+			c.addField(ErrAuthored, FieldPostgresExtensions, ref.ref(authored),
+				"PostgreSQL extension is not supported", name, "supported: "+ExtensionVector)
 		}
 	}
 }
@@ -366,6 +382,12 @@ func validateResolved(cfg ResolvedConfig, prov Provenance, user *loaded[UserDocu
 		// checked once resolved; the class stays authored, as the fix is.
 		c.addField(ErrAuthored, FieldDatabaseCreate, prov[FieldDatabaseCreate].Winner,
 			"database.create needs database.name", "", "set database.name to the database up should create")
+	}
+	if cfg.Postgres < 13 && slices.Contains(cfg.PostgresExtensions, ExtensionVector) {
+		// pgvector publishes no image for 12 (ADR 0016 §1).
+		c.addField(ErrAuthored, FieldPostgresExtensions, prov[FieldPostgresExtensions].Winner,
+			"vector needs PostgreSQL 13 or later", strconv.Itoa(cfg.Postgres),
+			"set postgres to 13 or later, or remove vector from postgresExtensions")
 	}
 
 	if cfg.RuntimeConnection.Name == "" {
