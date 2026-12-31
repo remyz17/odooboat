@@ -418,11 +418,22 @@ func applyModuleReport(result *ModuleResult, action ModuleAction, out jobOutput,
 	case report.OK:
 		return !report.Unfinished, nil
 	case report.Error != nil:
-		return !report.Unfinished, fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message)
+		return !report.Unfinished, withVectorHint(
+			fmt.Errorf("%w: module %s failed: %s: %s", ErrModule, action, report.Error.Type, report.Error.Message), report.Error)
 	case len(report.Problems) > 0: // the helper's own checks, before any change
 		return !report.Unfinished, fmt.Errorf("%w: %s", ErrModuleRefused, strings.Join(report.Problems, "; "))
 	}
 	return !report.Unfinished, fmt.Errorf("%w: module %s failed (exit %d)", ErrModule, action, out.ExitCode)
+}
+
+// withVectorHint says how to get the extension vector when the error that
+// report describes is that it is missing (ADR 0016 §3): PostgreSQL refuses to
+// create it, or a module of Odoo Enterprise says that it needs it.
+func withVectorHint(err error, report *ModuleError) error {
+	if !strings.Contains(report.Message, `extension "vector"`) && !strings.Contains(report.Message, "extension 'vector'") {
+		return err
+	}
+	return WithHint(err, `add "vector" to postgresExtensions and run odooboat up; a database made before that gets it from odooboat db export, then odooboat db restore --replace`)
 }
 
 // mergeModuleReports lists the requested modules in request order, from

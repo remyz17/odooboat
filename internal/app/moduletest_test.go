@@ -170,6 +170,18 @@ func TestModuleTestLoadError(t *testing.T) {
 	}
 }
 
+func TestModuleTestVectorHint(t *testing.T) {
+	for _, tc := range vectorErrors {
+		f := newTestFixture(t, testReport(func(r map[string]any) {
+			r["ok"], r["error"] = false, map[string]any{"type": tc.kind, "message": tc.message, "traceback": "tb"}
+		}))
+		_, err := f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}})
+		if !errors.Is(err, ErrModule) || !strings.HasSuffix(err.Error(), "module test failed: "+tc.kind+": "+tc.message) || Hint(err) != tc.hint {
+			t.Errorf("err = %v (hint %q), want the hint %q", err, Hint(err), tc.hint)
+		}
+	}
+}
+
 func TestModuleTestProblems(t *testing.T) {
 	f := newTestFixture(t, testReport(func(r map[string]any) {
 		r["ok"], r["problems"] = false, []any{"a is wrong", "b too"}
