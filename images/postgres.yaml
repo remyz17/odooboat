@@ -1,13 +1,21 @@
-# PostgreSQL server images (ADR 0009 §2). Edited by hand: each entry pins the
-# multi-arch index of the official postgres:<major>-bookworm image, for every
-# major version the matrix supports. Odooboat never pulls them implicitly.
+# PostgreSQL server images (ADR 0009 §2, ADR 0016 §1). Edited by hand: each
+# entry pins a multi-arch index, for every major version the matrix supports.
+# Odooboat never pulls them implicitly.
 #
-# Digests read with `docker buildx imagetools inspect` on 2026-11-19.
+# From 13 on, it is pgvector's own image: the official
+# postgres:<major>-bookworm with the files of the extension. pgvector publishes
+# none for 12, which keeps the official image.
+#
+# When a digest is refreshed, its PG_VERSION must not go back: data written by a
+# newer minor version would then run on an older one.
+#
+# Digests read with `docker buildx imagetools inspect`: 12 on 2026-11-19, the
+# others on 2026-12-31.
 schema: 1
 images:
   "12": docker.io/library/postgres:12-bookworm@sha256:2f2a8c2a7d10862e7fba2602e304523554f9df8244c632dafe2628ccb398fb5c
-  "13": docker.io/library/postgres:13-bookworm@sha256:f0cffcc050a9f1f3c78a9968e221badc1cdd02e2ae15b1de9b12bee1ba5ea2db
-  "14": docker.io/library/postgres:14-bookworm@sha256:a54c8b1e143b22f16b0fd3e249e9297a6f08828a143ee7108b1b5ca51f352765
-  "15": docker.io/library/postgres:15-bookworm@sha256:8180c3e1b9b603d2988f937dfbe51008bad5c4b07c77f35119695c027a7315ab
-  "16": docker.io/library/postgres:16-bookworm@sha256:ce3efec6bc404f6b15ebf5d9bed6b45a9d4655aea238d7dacc3467ccb05a1175
-  "17": docker.io/library/postgres:17-bookworm@sha256:837bed18782820fe967067cb5328b02b0d9992c1be9a37ee0c9c492cfc03af3b
+  "13": docker.io/pgvector/pgvector:pg13-bookworm@sha256:964793a441b8a7ba8698f99a63e8f341d1290a6534ebfd1b09deaa17f4512b4e
+  "14": docker.io/pgvector/pgvector:pg14-bookworm@sha256:191aad5c6a538ab0d596b8bc43e15a10f447a4788b274b7f680399ad9c4028d9
+  "15": docker.io/pgvector/pgvector:pg15-bookworm@sha256:b596c2b56a08e90fba3d05ca83d3b9835894329821afa0f1592a273ab573afc0
+  "16": docker.io/pgvector/pgvector:pg16-bookworm@sha256:074426f828739ebf16d1f67451d784117337662be1b699f255346cfbfbb7f281
+  "17": docker.io/pgvector/pgvector:pg17-bookworm@sha256:0a878d7e36210c23fc5a08d526a399a0c27726ac33e739e3dbfc78f5dea106ba
