@@ -41,20 +41,12 @@ func TestUpPreparesCluster(t *testing.T) {
 	if d == nil || !d.template || d.allowConnections || d.owner != envspec.SuperUser || !slices.Equal(d.extensions, []string{"pg_trgm"}) {
 		t.Fatalf("template = %+v", d)
 	}
-	conf := func() string {
-		for _, c := range f.engine.containers {
-			if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RoleOdoo {
-				return string(f.engine.copied[c.ID][envspec.RunDir+"/"+envspec.ConfFile])
-			}
-		}
-		return ""
-	}
 	// A dataset's code can change its role's settings, for every dataset.
 	if !strings.Contains(rolesScript, `ALTER ROLE :"odoo" RESET ALL;`) {
 		t.Error("up keeps the settings that a dataset gave to Odoo's role")
 	}
-	if !strings.Contains(conf(), "db_template = odooboat_template\n") {
-		t.Errorf("odoo.conf:\n%s", conf())
+	if conf := odooConf(f); !strings.Contains(conf, "db_template = odooboat_template\n") {
+		t.Errorf("odoo.conf:\n%s", conf)
 	}
 	f.mustUp()
 	if n := createsTemplate(fake); n != 1 {
@@ -64,8 +56,42 @@ func TestUpPreparesCluster(t *testing.T) {
 	f.rewrite("    options:\n      unaccent: \"True\"\n")
 	f.mustUp()
 	d = fake.dbs["odooboat_template_unaccent"]
-	if d == nil || !d.template || !slices.Equal(d.extensions, []string{"pg_trgm", "unaccent"}) || !strings.Contains(conf(), "db_template = odooboat_template_unaccent\n") {
-		t.Errorf("template = %+v, odoo.conf:\n%s", d, conf())
+	if d == nil || !d.template || !slices.Equal(d.extensions, []string{"pg_trgm", "unaccent"}) || !strings.Contains(odooConf(f), "db_template = odooboat_template_unaccent\n") {
+		t.Errorf("template = %+v, odoo.conf:\n%s", d, odooConf(f))
+	}
+}
+
+// odooConf is the odoo.conf of the environment's Odoo container.
+func odooConf(f *lifecycleFixture) string {
+	for _, c := range f.engine.containers {
+		if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RoleOdoo {
+			return string(f.engine.copied[c.ID][envspec.RunDir+"/"+envspec.ConfFile])
+		}
+	}
+	return ""
+}
+
+// A project that asks for vector gets a template of its own, so the databases
+// of one that stops asking do not have it (ADR 0016 §3).
+func TestUpPreparesVectorTemplate(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	fake := f.databases(map[string]*fakeDatabase{})
+	f.rewrite("  postgresExtensions: [vector]\n")
+	f.mustUp()
+	d := fake.dbs["odooboat_template_vector"]
+	if d == nil || !d.template || d.owner != envspec.SuperUser || !slices.Equal(d.extensions, []string{"vector", "pg_trgm"}) ||
+		!strings.Contains(odooConf(f), "db_template = odooboat_template_vector\n") {
+		t.Errorf("template = %+v, odoo.conf:\n%s", d, odooConf(f))
+	}
+	if fake.dbs["odooboat_template"] != nil {
+		t.Error("up made a template that nothing names")
+	}
+
+	f.rewrite("")
+	f.mustUp()
+	d = fake.dbs["odooboat_template"]
+	if d == nil || !d.template || !slices.Equal(d.extensions, []string{"pg_trgm"}) || !strings.Contains(odooConf(f), "db_template = odooboat_template\n") {
+		t.Errorf("without the list: template = %+v, odoo.conf:\n%s", d, odooConf(f))
 	}
 }
 
@@ -139,6 +165,13 @@ func TestPrepareScript(t *testing.T) {
 	order(prepareScript(13, []string{"pg_trgm", "unaccent"}), `GRANT CREATE ON DATABASE :"db" TO :"role";`, `ALTER SCHEMA public OWNER TO :"role";`,
 		`SET ROLE :"role";`, `CREATE EXTENSION "pg_trgm" WITH SCHEMA public;`, `CREATE EXTENSION "unaccent" WITH SCHEMA public;`, `RESET ROLE;`,
 		`ALTER FUNCTION public.unaccent(text) IMMUTABLE;`, `ALTER FUNCTION public.unaccent(text) OWNER TO :"role";`)
+	// vector is the superuser's, created while public is still its own.
+	const vector = `CREATE EXTENSION "vector" WITH SCHEMA public;`
+	all := prepareScript(17, []string{"pg_trgm", "unaccent", "vector"})
+	order(all, vector, `GRANT CREATE ON DATABASE`, `ALTER SCHEMA public OWNER`, `SET ROLE`, `CREATE EXTENSION "pg_trgm"`, `CREATE EXTENSION "unaccent"`, `RESET ROLE;`)
+	if strings.Count(all, "vector") != 1 {
+		t.Errorf("vector is named more than once:\n%s", all)
+	}
 	if s := prepareScript(12, []string{"uuid-ossp"}); strings.Contains(s, "SET ROLE") || !strings.Contains(s, `CREATE EXTENSION "uuid-ossp"`) ||
 		strings.Contains(s, "ALTER FUNCTION") {
 		t.Errorf("on 12:\n%s", s)

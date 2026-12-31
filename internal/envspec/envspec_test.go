@@ -258,15 +258,24 @@ func TestJob(t *testing.T) {
 // Odoo searches differently once unaccent is present, so the template
 // follows the option as Odoo reads it (ADR 0015 §4).
 func TestTemplateFor(t *testing.T) {
-	if got := TemplateFor(nil); got != "odooboat_template" {
+	const plain, unaccent = "odooboat_template", "odooboat_template_unaccent"
+	if got := TemplateFor(config.ResolvedConfig{}); got != plain {
 		t.Errorf("without the option: %q", got)
 	}
 	for value, want := range map[string]string{
-		"": Template, "False": Template, "0": Template, "no": Template, "off": Template, "None": Template,
-		"True": TemplateUnaccent, "1": TemplateUnaccent, "yes": TemplateUnaccent, "on": TemplateUnaccent,
+		"": plain, "False": plain, "0": plain, "no": plain, "off": plain, "None": plain,
+		"True": unaccent, "1": unaccent, "yes": unaccent, "on": unaccent,
 	} {
-		if got := TemplateFor(map[string]string{"unaccent": value}); got != want {
+		cfg := config.ResolvedConfig{Odoo: config.ResolvedOdoo{Options: map[string]string{"unaccent": value}}}
+		if got := TemplateFor(cfg); got != want {
 			t.Errorf("unaccent = %q: %q, want %q", value, got, want)
+		}
+	}
+	for value, want := range map[string]string{"": "odooboat_template_vector", "True": "odooboat_template_unaccent_vector"} {
+		cfg := config.ResolvedConfig{Odoo: config.ResolvedOdoo{Options: map[string]string{"unaccent": value}},
+			PostgresExtensions: []string{config.ExtensionVector}}
+		if got := TemplateFor(cfg); got != want {
+			t.Errorf("with vector, unaccent = %q: %q, want %q", value, got, want)
 		}
 	}
 }

@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/remyz17/odooboat/internal/config"
 	"github.com/remyz17/odooboat/internal/envspec"
 	"github.com/remyz17/odooboat/internal/runtime"
 )
@@ -48,7 +50,7 @@ const sealTemplateScript = `ALTER DATABASE :"name" WITH ALLOW_CONNECTIONS false 
 // names (ADR 0015 §2, §4). It runs at every up, once PostgreSQL is ready and
 // before anything else uses it.
 func (b boundEnvironment) prepareCluster(ctx context.Context, pg runtime.ContainerInfo) error {
-	template := envspec.TemplateFor(b.cfg.Odoo.Options)
+	template := envspec.TemplateFor(b.cfg)
 	out, err := b.runSQL(ctx, pg, maintenanceDatabase, clusterStateScript,
 		map[string]string{"odoo": envspec.PostgresUser, "super": envspec.SuperUser, "template": template})
 	if err != nil {
@@ -84,11 +86,7 @@ func (b boundEnvironment) createTemplate(ctx context.Context, pg runtime.Contain
 		map[string]string{"name": name, "role": envspec.SuperUser}); err != nil {
 		return err
 	}
-	extensions := []string{"pg_trgm"}
-	if name == envspec.TemplateUnaccent {
-		extensions = append(extensions, "unaccent")
-	}
-	if err := b.prepareDatabase(ctx, pg, name, envspec.PostgresUser, extensions); err != nil {
+	if err := b.prepareDatabase(ctx, pg, name, envspec.PostgresUser, envspec.TemplateExtensions(b.cfg)); err != nil {
 		return err
 	}
 	_, err := b.runSQL(ctx, pg, maintenanceDatabase, sealTemplateScript, map[string]string{"name": name})
@@ -107,14 +105,25 @@ func (b boundEnvironment) prepareDatabase(ctx context.Context, pg runtime.Contai
 // them; PostgreSQL 12 has none. Odoo's indexes call unaccent(text), which
 // must be immutable, and Odoo 18.0 alters it again at every creation, which
 // only its owner may do.
+//
+// vector comes first and stays the superuser's: only a superuser may create it,
+// and the owner of its C functions could crash the server by altering them. At
+// that moment public is still the superuser's too, so no other role can put
+// there an object that the extension's script would pick up (ADR 0016 §3).
 func prepareScript(major int, extensions []string) string {
 	var s strings.Builder
+	if slices.Contains(extensions, config.ExtensionVector) {
+		s.WriteString("CREATE EXTENSION \"vector\" WITH SCHEMA public;\n")
+	}
 	s.WriteString("GRANT CREATE ON DATABASE :\"db\" TO :\"role\";\nALTER SCHEMA public OWNER TO :\"role\";\n")
 	if major >= 13 {
 		s.WriteString("SET ROLE :\"role\";\n")
 	}
 	unaccent := false
 	for _, name := range extensions {
+		if name == config.ExtensionVector {
+			continue
+		}
 		s.WriteString("CREATE EXTENSION " + strconv.Quote(name) + " WITH SCHEMA public;\n")
 		unaccent = unaccent || name == "unaccent"
 	}
