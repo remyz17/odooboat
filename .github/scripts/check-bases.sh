@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that the base images recorded in images/bases.yaml were built from
-# the image sources of the checked-out commit (ADR 0016). Between the merge of
+# the image sources of the checked-out commit (ADR 0017). Between the merge of
 # an image change and the merge of the pull request that records its images,
 # they were not, and a release would embed the wrong images.
 #
