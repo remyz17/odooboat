@@ -51,6 +51,12 @@ changelog:
 release:
   # A tag with a suffix, such as v0.1.0-alpha.1, is published as a pre-release.
   prerelease: auto
+  # Pre-releases do not freeze the data formats (ADR 0007 A1).
+  header: |
+    {{ if .Prerelease -}}
+    > [!WARNING]
+    > This is a pre-release. The next version may refuse the environments and databases made with this one. Keep a copy of what matters with `odooboat db export`.
+    {{ end -}}
   footer: |
     Base images of this release: [images/bases.yaml](https://github.com/remyz17/odooboat/blob/{{ .Tag }}/images/bases.yaml).
     If they changed since your version, the next `odooboat up` needs `--pull`.
