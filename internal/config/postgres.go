@@ -2,9 +2,9 @@ package config
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/remyz17/odooboat/images"
@@ -51,6 +51,12 @@ var embeddedPostgres = sync.OnceValues(func() (PostgresImages, error) {
 // EmbeddedPostgresImages returns the server images compiled into this binary.
 func EmbeddedPostgresImages() (PostgresImages, error) { return embeddedPostgres() }
 
+// postgresTagRe matches a reference tagged with a major version, as the official
+// image writes it (16-bookworm) or as pgvector's does (pg16-bookworm).
+func postgresTagRe(major string) *regexp.Regexp {
+	return regexp.MustCompile(`:(pg)?` + regexp.QuoteMeta(major) + `[-@]`)
+}
+
 // ParsePostgresImages strictly decodes the server images. Every major version
 // the matrix supports must have one, and each reference must be pinned by
 // digest and tagged with its own major, which catches a misplaced line.
@@ -83,7 +89,7 @@ func ParsePostgresImages(data []byte, matrix Matrix) (PostgresImages, error) {
 			c.addField(ErrAuthored, FieldPath(field), ref.ref(field), "major version is not supported by the matrix", key, "")
 		case !publishedRe.MatchString(image):
 			c.addField(ErrAuthored, FieldPath(field), ref.ref(field), "a server image must be pinned by digest", image, "")
-		case !strings.Contains(image, ":"+key+"-") && !strings.Contains(image, ":"+key+"@"):
+		case !postgresTagRe(key).MatchString(image):
 			c.addField(ErrAuthored, FieldPath(field), ref.ref(field), "the image tag must name the same major version", image, "")
 		default:
 			p.images[major] = image
