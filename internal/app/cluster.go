@@ -107,9 +107,9 @@ func (b boundEnvironment) prepareDatabase(ctx context.Context, pg runtime.Contai
 // only its owner may do.
 //
 // vector comes first and stays the superuser's: only a superuser may create it,
-// and the owner of its C functions could crash the server by altering them. At
-// that moment public is still the superuser's too, so no other role can put
-// there an object that the extension's script would pick up (ADR 0016 §3).
+// and the owner of its C functions could crash the server by altering them. It
+// runs before role receives anything in the database, so that role has put
+// nothing there for the extension's script to pick up (ADR 0016 §3).
 func prepareScript(major int, extensions []string) string {
 	var s strings.Builder
 	if slices.Contains(extensions, config.ExtensionVector) {

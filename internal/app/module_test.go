@@ -287,7 +287,7 @@ func TestModuleUpdateFailed(t *testing.T) {
 	}
 }
 
-const vectorHint = `add "vector" to postgresExtensions and run odooboat up; a database made before that gets it from odooboat db export, then odooboat db restore --replace`
+const vectorHint = `add "vector" to postgresExtensions and run odooboat up; a database made before that gets it from odooboat db export, then odooboat db restore --replace --no-neutralize --keep-identity`
 
 // vectorErrors are how a module that needs vector fails, and one that does not.
 var vectorErrors = []struct{ kind, message, hint string }{

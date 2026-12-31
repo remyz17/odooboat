@@ -433,7 +433,7 @@ func withVectorHint(err error, report *ModuleError) error {
 	if !strings.Contains(report.Message, `extension "vector"`) && !strings.Contains(report.Message, "extension 'vector'") {
 		return err
 	}
-	return WithHint(err, `add "vector" to postgresExtensions and run odooboat up; a database made before that gets it from odooboat db export, then odooboat db restore --replace`)
+	return WithHint(err, `add "vector" to postgresExtensions and run odooboat up; a database made before that gets it from odooboat db export, then odooboat db restore --replace --no-neutralize --keep-identity`)
 }
 
 // mergeModuleReports lists the requested modules in request order, from

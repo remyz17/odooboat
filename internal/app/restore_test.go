@@ -678,3 +678,41 @@ func TestRestoreRefusesVector(t *testing.T) {
 	refused(t, f, "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n", "needs the PostgreSQL extension vector, which only a superuser can create",
 		"drop it from the source database, if nothing uses it, then make the backup again")
 }
+
+// Until the next up, the server's container is the one of an earlier build,
+// without pgvector: the restore says so before the question and any change.
+func TestRestoreVectorNeedsUp(t *testing.T) {
+	const create = "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n"
+	for name, tc := range map[string]struct {
+		extra, preData string
+		refused        bool
+	}{
+		"in the backup":  {"", create, true},
+		"asked for":      {"  postgresExtensions: [vector]\n", "SET a;\n", true},
+		"without vector": {"", "SET a;\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLifecycle(t, newResourceEngine(t), tc.extra)
+			f.mustUp()
+			prod := odooDatabase("18.0.1.3")
+			fake := f.databases(map[string]*fakeDatabase{"prod": prod})
+			fake.preData, fake.withoutVector = tc.preData, true
+			asked := false
+			_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 15), Replace: true,
+				Confirm: func(context.Context, string) (bool, error) { asked = true; return true, nil }})
+			if !tc.refused {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrDatabase) || !strings.Contains(err.Error(), "the running PostgreSQL server does not have the extension vector") ||
+				Hint(err) != "run odooboat up --pull, then restore again" {
+				t.Errorf("err = %v (hint %q)", err, Hint(err))
+			}
+			if asked || len(fake.dbs) != 1 || fake.dbs["prod"] != prod {
+				t.Errorf("asked %v, databases %v", asked, fake.dbs)
+			}
+		})
+	}
+}
