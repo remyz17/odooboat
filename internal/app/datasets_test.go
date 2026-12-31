@@ -71,6 +71,8 @@ type pgFake struct {
 	// metadata record exists, independently of the database.
 	filestores, records map[string]bool
 	calls               []sqlCall
+	// withoutVector is a server whose container predates pgvector's image.
+	withoutVector bool
 	// failOn makes a psql script or a command containing it fail, after
 	// the script lines before it are applied.
 	failOn string
@@ -366,6 +368,12 @@ func (p *pgFake) psql(req runtime.ExecRequest) (string, int) {
 		p.roles[call.vars["odoo"]], p.roles[call.vars["staging"]] = true, true
 		p.superPassword, p.stagingGranted = false, true
 		return "", 0
+	}
+	if strings.Contains(call.script, "pg_available_extensions") {
+		if p.withoutVector {
+			return "f\n", 0
+		}
+		return "t\n", 0
 	}
 	for _, m := range createdExtensionRe.FindAllStringSubmatch(call.script, -1) {
 		if call.role != envspec.SuperUser {

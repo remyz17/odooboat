@@ -191,6 +191,12 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 	if err := refuseExtensions(b.cfg.Postgres, extensions); err != nil {
 		return err
 	}
+	prepared := preparedExtensions(b.cfg.Postgres, extensions, b.cfg.PostgresExtensions)
+	if slices.Contains(prepared, config.ExtensionVector) {
+		if err := b.requireVector(ctx, pg); err != nil {
+			return err
+		}
+	}
 	dbs, err := b.listDatabases(ctx, pg)
 	if err != nil {
 		return err
@@ -252,7 +258,7 @@ func (s WorkspaceService) restoreDataset(ctx context.Context, b boundEnvironment
 		}
 		return fail(err)
 	}
-	if err := b.prepareDatabase(ctx, pg, tmp, tmp, preparedExtensions(b.cfg.Postgres, extensions, b.cfg.PostgresExtensions)); err != nil {
+	if err := b.prepareDatabase(ctx, pg, tmp, tmp, prepared); err != nil {
 		return fail(err)
 	}
 	err = run.phase(ctx, StepLoad, ResourceDatabase, req.Name, func(m *meter) error {
@@ -402,6 +408,23 @@ func refuseExtensions(major int, extensions []archive.Extension) error {
 		"drop it from the source database, if nothing uses it, then make the backup again")
 }
 
+const vectorAvailableScript = `SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'vector');
+`
+
+// requireVector refuses a server whose container is still the one of an
+// earlier build, without pgvector's files: only up replaces it.
+func (b boundEnvironment) requireVector(ctx context.Context, pg runtime.ContainerInfo) error {
+	out, err := b.runSQL(ctx, pg, maintenanceDatabase, vectorAvailableScript, nil)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) == "t" {
+		return nil
+	}
+	return WithHint(fmt.Errorf("%w: the running PostgreSQL server does not have the extension vector, which the restored database needs", ErrDatabase),
+		"run odooboat up --pull, then restore again")
+}
+
 // preparedExtensions are the extensions to create before the load: pg_trgm,
 // as Odoo does, unless the backup has it in another schema, which its
 // indexes then name; unaccent only when the backup has it, because its presence
@@ -536,8 +559,9 @@ func (b boundEnvironment) loadDatabase(ctx context.Context, pg runtime.Container
 		cmd = []string{"pg_restore", "-U", tmp, "--no-owner", "--no-acl", "--exit-on-error"}
 		if b.cfg.Postgres < 13 || hasVector(extensions) {
 			// Only an extension's owner comments on it: the superuser, for all
-			// of them on 12 and for vector everywhere. pg_restore cannot skip
-			// one comment, so those of the tables are lost too.
+			// of them on 12 and for vector everywhere. The comments of the
+			// tables are lost too; keeping them would need an edited list of
+			// the archive's content (ADR 0016 §4).
 			cmd = append(cmd, "--no-comments")
 		}
 		cmd = append(cmd, "-d", connectTo(tmp))
