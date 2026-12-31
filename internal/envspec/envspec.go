@@ -55,21 +55,34 @@ const (
 	// StagingRole owns a cloned or restored database until it is ready, so
 	// Odoo's list_dbs, and with it the cron workers, ignore it (ADR 0012 A1.1).
 	StagingRole = "odooboat_staging"
-	// Template and TemplateUnaccent are what Odoo copies to create a
-	// database: a role that is not a superuser cannot prepare the unaccent
-	// extension itself (ADR 0015 §4).
-	Template         = "odooboat_template"
-	TemplateUnaccent = "odooboat_template_unaccent"
 )
 
-// TemplateFor is the template that fits Odoo's options. There are two
-// because Odoo searches differently as soon as unaccent is present.
-func TemplateFor(options map[string]string) string {
-	switch strings.ToLower(options["unaccent"]) {
+// templatePrefix begins the names of the databases that Odoo copies to create
+// one: a role that is not a superuser cannot prepare unaccent or vector itself
+// (ADR 0015 §4, ADR 0016 §3).
+const templatePrefix = "odooboat_template"
+
+// TemplateExtensions lists what a new database of cfg gets. unaccent follows
+// the option as Odoo reads it, because Odoo searches differently as soon as the
+// extension is present.
+func TemplateExtensions(cfg config.ResolvedConfig) []string {
+	extensions := []string{"pg_trgm"}
+	switch strings.ToLower(cfg.Odoo.Options["unaccent"]) {
 	case "", "0", "no", "false", "off", "none":
-		return Template
+	default:
+		extensions = append(extensions, "unaccent")
 	}
-	return TemplateUnaccent
+	if slices.Contains(cfg.PostgresExtensions, config.ExtensionVector) {
+		extensions = append(extensions, config.ExtensionVector)
+	}
+	return extensions
+}
+
+// TemplateFor names the template that holds TemplateExtensions: one name per
+// set, so a template never has to change.
+func TemplateFor(cfg config.ResolvedConfig) string {
+	// Odoo needs pg_trgm, so every template has it and no name says so.
+	return strings.Join(append([]string{templatePrefix}, TemplateExtensions(cfg)[1:]...), "_")
 }
 
 // Identity names the environment and the operation creating resources.
@@ -352,7 +365,7 @@ func OdooConf(cfg config.ResolvedConfig, postgresHost, masterPassword string, co
 		{"db_port", strconv.Itoa(PostgresPort)},
 		{"db_user", PostgresUser},
 		{"db_password", PostgresPassword},
-		{"db_template", TemplateFor(cfg.Odoo.Options)},
+		{"db_template", TemplateFor(cfg)},
 		{"data_dir", DataDir},
 		{"addons_path", strings.Join(addons, ",")},
 		{"http_interface", "0.0.0.0"},
