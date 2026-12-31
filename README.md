@@ -154,7 +154,7 @@ project:
 
 environments:
   dev:
-    httpPort: 8069                   # otherwise Docker chooses a free port
+    httpPort: 8069                   # otherwise Docker chooses a port, new at each start
   next:
     odooVersion: "19.0"
     odoo:
@@ -190,6 +190,14 @@ odooboat config explain postgres
 The default Python is in bold. The default PostgreSQL is 16 for every version.
 
 ## Scripts and agents
+
+Coding agents can learn to use Odooboat from its [skill](skills/odooboat):
+
+```sh
+npx skills add remyz17/odooboat
+```
+
+For scripts and agents alike:
 
 - `--output json` or `--output yaml` prints the result as data on stdout. Progress and errors go to stderr, and `--progress json` makes them data too.
 - Commands that delete or replace data ask for confirmation on a terminal. Without one, they refuse unless you pass `--yes`.
