@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestFilterRestrict(t *testing.T) {
+func TestFilterDump(t *testing.T) {
 	for _, tc := range []struct{ name, in, want string }{
 		{"header and last line", "-- c\n\n\\restrict K\nSET a;\nX\n\\unrestrict K\n", "-- c\n\nSET a;\nX\n"},
 		{"restrict after a statement is kept", "SET a;\n\\restrict K\n", "SET a;\n\\restrict K\n"},
@@ -22,7 +22,7 @@ func TestFilterRestrict(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			if err := FilterRestrict(&out, strings.NewReader(tc.in)); err != nil {
+			if err := FilterDump(&out, strings.NewReader(tc.in)); err != nil {
 				t.Fatal(err)
 			}
 			if out.String() != tc.want {
@@ -32,11 +32,41 @@ func TestFilterRestrict(t *testing.T) {
 	}
 }
 
-func TestFilterRestrictLongLine(t *testing.T) {
+// Only its owner, the superuser, may comment on vector (ADR 0016 §4). The
+// statement is one line before the first table; anything else is kept whole.
+func TestFilterDumpVectorComment(t *testing.T) {
+	const comment = "COMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access methods';\n"
+	const create = "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n"
+	const table = "CREATE TABLE public.t (\n    a text\n);\n"
+	const rows = "COPY public.t (a) FROM stdin;\n" + comment + "\\.\n"
+	for _, tc := range []struct{ name, in, want string }{
+		{"before the first table", "SET a;\n" + create + comment + table, "SET a;\n" + create + table},
+		{"in the rows of a table", table + rows, table + rows},
+		{"dropped, and kept as a row", create + comment + table + rows, create + table + rows},
+		{"another extension", "COMMENT ON EXTENSION pg_trgm IS 'x';\n" + table, "COMMENT ON EXTENSION pg_trgm IS 'x';\n" + table},
+		{"on several lines", "COMMENT ON EXTENSION vector IS 'two\nlines';\n" + table, "COMMENT ON EXTENSION vector IS 'two\nlines';\n" + table},
+		{"cut after an escaped quote", "COMMENT ON EXTENSION vector IS 'it'';\ns';\n" + table, "COMMENT ON EXTENSION vector IS 'it'';\ns';\n" + table},
+		{"with an escaped quote", "COMMENT ON EXTENSION vector IS 'it''s';\n" + table, table},
+		{"the first one only", comment + "SELECT 1;\n" + comment, "SELECT 1;\n" + comment},
+		{"with a restriction", "\\restrict K\n" + create + comment + table + "\\unrestrict K\n", create + table},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := FilterDump(&out, strings.NewReader(tc.in)); err != nil {
+				t.Fatal(err)
+			}
+			if out.String() != tc.want {
+				t.Fatalf("got %q, want %q", out.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestFilterDumpLongLine(t *testing.T) {
 	long := strings.Repeat("x", 10<<20)
 	in := "SET a;\n" + long + "\n"
 	var out bytes.Buffer
-	if err := FilterRestrict(&out, strings.NewReader(in)); err != nil {
+	if err := FilterDump(&out, strings.NewReader(in)); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != in {
@@ -89,12 +119,12 @@ func (s *sampled) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestFilterRestrictMemory(t *testing.T) {
+func TestFilterDumpMemory(t *testing.T) {
 	if testing.Short() {
 		t.Skip("streams 512 MiB")
 	}
 	w := &sampled{base: liveHeap()}
-	if err := FilterRestrict(w, &lines{left: 512 << 20}); err != nil {
+	if err := FilterDump(w, &lines{left: 512 << 20}); err != nil {
 		t.Fatal(err)
 	}
 	if w.written < 512<<20-100 {

@@ -584,3 +584,97 @@ func TestRestoreExtensionSchema(t *testing.T) {
 		t.Errorf("on 12: err = %v", err)
 	}
 }
+
+// A backup that has vector restores even when the project does not ask for it:
+// the superuser creates the extension in the empty database, and the load skips
+// the comment that only its owner may write (ADR 0016 §3, §4).
+func TestRestoreVector(t *testing.T) {
+	const create = "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\nCOMMENT ON EXTENSION vector IS 'vector data type and ivfflat and hnsw access methods';\n"
+	for name, tc := range map[string]struct {
+		extra      string
+		zip        bool
+		statements string
+		extensions []string
+		noComments bool
+	}{
+		"odoo zip":                     {zip: true, statements: create, extensions: []string{"vector", "pg_trgm"}},
+		"custom dump":                  {statements: create, extensions: []string{"vector", "pg_trgm"}, noComments: true},
+		"custom dump without it":       {statements: "SET a;\n", extensions: []string{"pg_trgm"}},
+		"asked for, dump without it":   {extra: "  postgresExtensions: [vector]\n", statements: "SET a;\n", extensions: []string{"vector", "pg_trgm"}},
+		"asked for, and in the backup": {extra: "  postgresExtensions: [vector]\n", statements: create, extensions: []string{"vector", "pg_trgm"}, noComments: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newLifecycle(t, newResourceEngine(t), tc.extra)
+			f.mustUp()
+			fake := f.databases(map[string]*fakeDatabase{})
+			file := customDump(t, 15)
+			if tc.zip {
+				file = odooZipOf(t, tc.statements+testDump, "18.0", nil)
+			} else {
+				fake.preData = tc.statements
+			}
+			if _, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: file}); err != nil {
+				t.Fatal(err)
+			}
+			if got := fake.dbs["prod"].extensions; !slices.Equal(got, tc.extensions) {
+				t.Errorf("prepared %v, want %v", got, tc.extensions)
+			}
+			created, loaded := -1, -1
+			for i, c := range fake.calls {
+				switch {
+				case strings.Contains(c.script, `CREATE EXTENSION "vector"`):
+					created = i
+					if !strings.HasPrefix(c.db, "ob-restore-") || c.role != envspec.SuperUser {
+						t.Errorf("vector created in %q as %q", c.db, c.role)
+					}
+				case c.script == "pg_restore" || strings.HasPrefix(c.script, "\\restrict "):
+					loaded = i
+				}
+			}
+			if loaded < 0 || created > loaded {
+				t.Fatalf("created at %d, loaded at %d", created, loaded)
+			}
+			load := fake.calls[loaded]
+			if strings.Contains(load.script, "COMMENT ON EXTENSION vector") || slices.Contains(load.cmd, "--no-comments") != tc.noComments {
+				t.Errorf("load %q:\n%s", load.cmd, load.script)
+			}
+			// The project's own template does not follow the backup.
+			fake.dbs = map[string]*fakeDatabase{}
+			f.mustUp()
+			if fake.dbs["odooboat_template"] == nil && tc.extra == "" {
+				t.Errorf("templates after up: %v", fake.dbs)
+			}
+		})
+	}
+}
+
+// The tables of a backup name the schema of vector's type, and odooboat
+// creates it in public only.
+func TestRestoreRefusesVector(t *testing.T) {
+	refused := func(t *testing.T, f *lifecycleFixture, preData, want, hint string) {
+		t.Helper()
+		fake := f.databases(map[string]*fakeDatabase{"prod": odooDatabase("18.0.1.3")})
+		fake.preData = preData
+		asked := false
+		_, err := f.restore(context.Background(), RestoreDatabaseRequest{Name: "prod", File: customDump(t, 12), Replace: true,
+			Confirm: func(context.Context, string) (bool, error) { asked = true; return true, nil }})
+		if !errors.Is(err, ErrIncompatibleData) || !strings.Contains(err.Error(), want) || Hint(err) != hint {
+			t.Errorf("err = %v (hint %q)", err, Hint(err))
+		}
+		if asked || len(fake.dbs) != 1 {
+			t.Errorf("asked %v, databases %v", asked, fake.dbs)
+		}
+	}
+	f := newLifecycle(t, newResourceEngine(t), "")
+	f.mustUp()
+	refused(t, f, "CREATE SCHEMA tools;\nCREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA tools;\n", `extension vector in schema "tools"`,
+		"run ALTER EXTENSION vector SET SCHEMA public in the source database, then make the backup again")
+
+	engine := newResourceEngine(t)
+	engine.images[postgresRef(t, 12)] = runtime.ImageInfo{ID: "sha256:" + strings.Repeat("4", 64), Arch: "arm64", Env: []string{"PG_MAJOR=12"}}
+	engine.images["sha256:"+strings.Repeat("4", 64)] = engine.images[postgresRef(t, 12)]
+	f = newLifecycle(t, engine, "  postgres: 12\n")
+	f.mustUp()
+	refused(t, f, "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;\n", "needs the PostgreSQL extension vector, which only a superuser can create",
+		"drop it from the source database, if nothing uses it, then make the backup again")
+}
