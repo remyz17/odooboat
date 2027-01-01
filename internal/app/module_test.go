@@ -477,6 +477,23 @@ func TestModuleNotReadyAfterJob(t *testing.T) {
 	}
 }
 
+// The module's error is the cause, and the server's the consequence.
+func TestModuleFailedAndNotReady(t *testing.T) {
+	f := newModuleFixture(t)
+	odooReadyTimeout = 2 * time.Second
+	f.engine.jobRun = func(runtime.ContainerSpec, map[string][]byte) (string, string, int) {
+		f.engine.probeOdoo = func() (string, int) { return serverError, 1 }
+		return moduleReport(false, nil, nil, map[string]any{"type": "ModuleNotFoundError", "message": "No module named 'x'", "traceback": "tb"}), "", 1
+	}
+	result, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale")
+	if !errors.Is(err, ErrModule) || errors.Is(err, ErrNotReady) || !strings.Contains(err.Error(), "No module named 'x'") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(result.Problems) != 1 || !strings.Contains(result.Problems[0], "HTTP 500") {
+		t.Errorf("problems = %q", result.Problems)
+	}
+}
+
 func (f *moduleFixture) uninstall(confirm func(context.Context, string) (bool, error), modules ...string) (ModuleResult, error) {
 	return f.service.ModuleUninstall(context.Background(), ModuleRequest{Selector: f.selector, Database: "demo", Modules: modules,
 		Wait: WaitOptions{Policy: WaitFailFast}, Confirm: confirm})

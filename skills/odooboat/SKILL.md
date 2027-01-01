@@ -42,7 +42,7 @@ Sources are mounted, so files edited on the host are already in the container. T
    odooboat module install my_module -o json    # new module
    ```
 
-`update` is needed for every kind of change, Python included: it is what restarts Odoo with the new code. Keep this order: a module that cannot be imported fails `test` quickly, but makes `update` wait two minutes for an Odoo that cannot start, then exit 10. After such a failure, fix the code and run `module update` again.
+`update` is needed for every kind of change, Python included: it is what restarts Odoo with the new code. Keep this order: a module that cannot be imported fails both, but after a failed `update` the running Odoo may not serve its database any more, which `problems` then says. Fix the code and run `module update` again.
 
 Useful options of `module test`:
 

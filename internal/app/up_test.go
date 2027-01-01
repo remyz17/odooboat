@@ -32,7 +32,9 @@ type resourceEngine struct {
 	// container of that role stop as soon as it starts.
 	probeExit   int
 	exitOnStart runtime.Role
-	logCalls    []logCall
+	// probeOdoo, when set, answers Odoo's readiness probes instead.
+	probeOdoo func() (report string, exit int)
+	logCalls  []logCall
 	// sessionCalls records started exec sessions; nextSession is the session
 	// the next StartExec returns, one exiting 0 when nil.
 	sessionCalls []sessionCall
@@ -269,6 +271,13 @@ func (e *resourceEngine) ExecContainer(ctx context.Context, id string, req runti
 	if c := e.byID(id); c == nil || c.State != runtime.ContainerRunning {
 		return runtime.ExecResult{}, fmt.Errorf("container %s is not running", id)
 	}
+	if e.probeOdoo != nil && slices.Contains(req.Cmd, "ready") {
+		out, code := e.probeOdoo()
+		if req.Stdout != nil {
+			_, _ = io.WriteString(req.Stdout, out)
+		}
+		return runtime.ExecResult{ExitCode: code}, nil
+	}
 	if e.execOutput == nil && len(req.Cmd) > 0 && req.Cmd[0] == "psql" {
 		if e.cluster == nil {
 			e.cluster = newPGFake(map[string]*fakeDatabase{})
@@ -399,8 +408,10 @@ type lifecycleFixture struct {
 func newLifecycle(t *testing.T, engine *resourceEngine, extra string) *lifecycleFixture {
 	t.Helper()
 	postgresReadyTimeout, odooReadyTimeout, readyInterval = 50*time.Millisecond, 50*time.Millisecond, time.Millisecond
+	odooErrorGrace = 5 * time.Millisecond
 	t.Cleanup(func() {
 		postgresReadyTimeout, odooReadyTimeout, readyInterval = 60*time.Second, 120*time.Second, time.Second
+		odooErrorGrace = 10 * time.Second
 	})
 	service, selector, root := buildFixture(t, engine, communityLines(t, localBaseID, "community-18.0")+extra)
 	return &lifecycleFixture{t: t, engine: engine, service: service, selector: selector, root: root}
@@ -617,6 +628,40 @@ func TestUpReportsNotReadyWithLogs(t *testing.T) {
 	}
 }
 
+const serverError = `{"protocol": 1, "ready": false, "status": 500}`
+
+// Odoo that answers with an error is started: waiting longer changes nothing.
+func TestUpStopsWaitingForAnOdooThatAnswersWithErrors(t *testing.T) {
+	engine := newResourceEngine(t)
+	f := newLifecycle(t, engine, "")
+	odooReadyTimeout = 2 * time.Second
+	engine.probeOdoo = func() (string, int) { return serverError, 1 }
+	_, err := f.up(false)
+	if !errors.Is(err, ErrNotReady) || !strings.Contains(err.Error(), "HTTP 500") || Hint(err) == "" {
+		t.Fatalf("err = %v, hint %q", err, Hint(err))
+	}
+}
+
+// An error between two other answers is part of the start.
+func TestUpWaitsThroughPassingErrors(t *testing.T) {
+	engine := newResourceEngine(t)
+	f := newLifecycle(t, engine, "")
+	odooReadyTimeout = time.Minute
+	probes := 0
+	engine.probeOdoo = func() (string, int) {
+		switch probes++; {
+		case probes > 40:
+			return `{"protocol": 1, "ready": true, "status": 200}`, 0
+		case probes%2 == 0:
+			return `{"protocol": 1, "ready": false, "error": "timed out"}`, 1
+		}
+		return serverError, 1
+	}
+	if _, err := f.up(false); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestUpRequiresCapabilitiesBeforeBuilding(t *testing.T) {
 	engine := newResourceEngine(t)
 	engine.capabilities = slices.DeleteFunc(slices.Clone(lifecycleCapabilities), func(c runtime.Capability) bool { return c == runtime.CapContainerCopy })
@@ -802,8 +847,19 @@ func TestPartialErrorExposesCompletedResources(t *testing.T) {
 
 // Another user would put "role does not exist" in the server's log.
 func TestReadinessProbeUser(t *testing.T) {
-	probe := readinessProbe(runtime.RolePostgres)
+	probe := readinessProbe(runtime.RolePostgres, time.Minute)
 	if i := slices.Index(probe, "-U"); i < 0 || probe[i+1] != "postgres" {
 		t.Fatalf("probe = %q", probe)
+	}
+}
+
+// The first answer comes once the database is loaded, or has failed to: a
+// request that gives up earlier never sees the error.
+func TestReadinessProbeWaitsForTheDatabaseToLoad(t *testing.T) {
+	for left, want := range map[time.Duration]string{2 * time.Minute: "30", 12 * time.Second: "12", 500 * time.Millisecond: "5", -time.Second: "5"} {
+		probe := readinessProbe(runtime.RoleOdoo, left)
+		if i := slices.Index(probe, "--timeout"); i < 0 || probe[i+1] != want {
+			t.Errorf("%s left: probe = %q, want --timeout %s", left, probe, want)
+		}
 	}
 }

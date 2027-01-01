@@ -3,8 +3,10 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -39,6 +41,8 @@ var (
 	postgresReadyTimeout = 60 * time.Second
 	odooReadyTimeout     = 120 * time.Second
 	readyInterval        = time.Second
+	// odooErrorGrace is how long Odoo may answer with errors only.
+	odooErrorGrace = 10 * time.Second
 )
 
 // Stop grace periods: PostgreSQL gets time for a clean shutdown.
@@ -754,19 +758,33 @@ func startContainer(ctx context.Context, containers runtime.ContainerStore, id s
 	return err
 }
 
-// readinessProbe is the command executed in a container to test readiness.
-func readinessProbe(role runtime.Role) []string {
+// readinessProbe is the command executed in a container to test readiness,
+// with the time left to become ready. Odoo answers the first request once it
+// has loaded the database, or failed to, which takes longer than the helper's
+// own timeout on a large one.
+func readinessProbe(role runtime.Role, left time.Duration) []string {
 	if role == runtime.RolePostgres {
 		// TCP, not the socket: during initialization the image runs a
 		// temporary server listening on its socket only.
 		return []string{"pg_isready", "-q", "-h", "127.0.0.1", "-p", strconv.Itoa(envspec.PostgresPort), "-U", envspec.SuperUser}
 	}
 	return []string{"python", "-I", envspec.HelperPath, "ready", "--url",
-		"http://127.0.0.1:" + strconv.Itoa(envspec.HTTPPort) + "/web/health"}
+		"http://127.0.0.1:" + strconv.Itoa(envspec.HTTPPort) + "/web/health",
+		"--timeout", strconv.Itoa(int(min(max(left, 5*time.Second), 30*time.Second).Seconds()))}
+}
+
+// answersWithError reads a failed probe's report: Odoo runs, and the page
+// that only says so fails. It cannot load its database.
+func answersWithError(report []byte) bool {
+	var answer struct {
+		Status int `json:"status"`
+	}
+	return json.Unmarshal(report, &answer) == nil && answer.Status == http.StatusInternalServerError
 }
 
 // waitReady polls the container's readiness probe until it succeeds, the
-// container stops, or the deadline passes (ADR 0009 §5).
+// container stops, Odoo keeps answering with errors, or the deadline passes
+// (ADR 0009 §5, ADR 0013 A4).
 // When it gives up, the container's last log lines are the wait step's
 // output.
 func waitReady(ctx context.Context, containers runtime.ContainerStore, c *envspec.Container, wait *stepRun) error {
@@ -775,7 +793,7 @@ func waitReady(ctx context.Context, containers runtime.ContainerStore, c *envspe
 		timeout = postgresReadyTimeout
 	}
 	deadline := time.Now().Add(timeout)
-	probe := readinessProbe(c.Role)
+	var failingSince time.Time
 	for {
 		info, err := containers.InspectContainer(ctx, c.Spec.Name)
 		if err != nil {
@@ -785,12 +803,23 @@ func waitReady(ctx context.Context, containers runtime.ContainerStore, c *envspe
 			return notReady(ctx, containers, info.ID, c.Role, wait, fmt.Sprintf("%s container %s stopped (state %s, exit code %d)",
 				c.Role, c.Spec.Name, info.State, info.ExitCode))
 		}
-		result, err := containers.ExecContainer(ctx, info.ID, runtime.ExecRequest{Cmd: probe})
+		var report bytes.Buffer
+		result, err := containers.ExecContainer(ctx, info.ID, runtime.ExecRequest{
+			Cmd: readinessProbe(c.Role, time.Until(deadline)), Stdout: &report})
 		if err != nil {
 			return err
 		}
 		if result.ExitCode == 0 {
 			return nil
+		}
+		switch {
+		case !answersWithError(report.Bytes()):
+			failingSince = time.Time{}
+		case failingSince.IsZero():
+			failingSince = time.Now()
+		case time.Since(failingSince) >= odooErrorGrace:
+			return notReady(ctx, containers, info.ID, c.Role, wait, fmt.Sprintf("%s container %s runs, but answers every request with HTTP 500",
+				c.Role, c.Spec.Name))
 		}
 		if time.Now().After(deadline) {
 			return notReady(ctx, containers, info.ID, c.Role, wait, fmt.Sprintf("%s container %s was not ready after %s", c.Role, c.Spec.Name, timeout))
