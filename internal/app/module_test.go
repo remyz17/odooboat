@@ -187,7 +187,7 @@ func TestModuleUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := f.jobName()
-	want := []string{"stop " + odoo, "create " + job, "copy " + job, "start " + job, "remove " + job, "start " + odoo}
+	want := []string{"stop " + odoo, "create " + job, "start " + job, "remove " + job, "start " + odoo}
 	if !slices.Equal(f.engine.calls, want) {
 		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(f.engine.calls, "\n"), strings.Join(want, "\n"))
 	}

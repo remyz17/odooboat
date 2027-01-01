@@ -317,7 +317,7 @@ func TestModuleTestExisting(t *testing.T) {
 		t.Errorf("requests = %v", f.raw)
 	}
 	odoo, job := f.odooName(), f.jobName()
-	want := []string{"stop " + odoo, "create " + job, "copy " + job, "start " + job, "remove " + job, "start " + odoo}
+	want := []string{"stop " + odoo, "create " + job, "start " + job, "remove " + job, "start " + odoo}
 	if !slices.Equal(f.engine.calls, want) {
 		t.Errorf("calls = %v", f.engine.calls)
 	}

@@ -82,15 +82,6 @@ func runJob(ctx context.Context, containers runtime.ContainerStore, job envspec.
 		}
 		_ = ignoreNotFound(containers.RemoveContainer(cleanup, id))
 	}()
-	if len(job.Files) > 0 {
-		archive, err := envspec.Archive(job.Files)
-		if err != nil {
-			return jobOutput{}, err
-		}
-		if err := containers.CopyToContainer(ctx, id, job.Files[0].Dir, bytes.NewReader(archive)); err != nil {
-			return jobOutput{}, err
-		}
-	}
 	if err := containers.StartContainer(ctx, id); err != nil {
 		return jobOutput{}, err
 	}
@@ -247,7 +238,7 @@ func (s WorkspaceService) openJobEnvironment(ctx context.Context, env LockedEnvi
 		return je, err
 	}
 	required := []runtime.Capability{
-		runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerCopy, runtime.CapContainerExitStatus,
+		runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerFiles, runtime.CapContainerExitStatus,
 		runtime.CapLogsFollow, runtime.CapLogsFollowEnds, runtime.CapLogsSeparateStreams,
 	}
 	if needsBindMounts(env.Config) {

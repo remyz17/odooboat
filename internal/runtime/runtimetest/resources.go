@@ -56,7 +56,7 @@ func newFixture(ctx context.Context, t *testing.T, engine runtime.Engine) *fixtu
 	t.Helper()
 	ref := os.Getenv(PullRefEnv)
 	if ref == "" {
-		t.Fatalf("%s is empty: the container tests need an image with a shell, pinned by digest "+
+		t.Fatalf("%s is empty: the container tests need an image with a shell, a user nobody, /opt and /srv, pinned by digest "+
 			"(for example docker.io/library/alpine:3.22@sha256:...)", PullRefEnv)
 	}
 	images := imageStore(t, engine)
@@ -166,22 +166,6 @@ func (f *fixture) cleanup() {
 	}
 }
 
-func fileArchive(t *testing.T, name, content string, mode int64) *bytes.Buffer {
-	t.Helper()
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(content)), Typeflag: tar.TypeReg}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write([]byte(content)); err != nil {
-		t.Fatal(err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return &buf
-}
-
 func requireCapabilities(t *testing.T, engine runtime.Engine, caps ...runtime.Capability) {
 	t.Helper()
 	for _, c := range caps {
@@ -192,13 +176,13 @@ func requireCapabilities(t *testing.T, engine runtime.Engine, caps ...runtime.Ca
 }
 
 // Containers: labelled lifecycle, filtered listing, exec results and stream
-// separation, copying before start, exit status, and bounded logs.
+// separation, files at the start, exit status, and bounded logs.
 func testContainerLifecycle(t *testing.T, connect Factory) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	engine := connect(ctx, t)
 	defer engine.Close()
-	requireCapabilities(t, engine, runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerCopy,
+	requireCapabilities(t, engine, runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerFiles,
 		runtime.CapContainerExitStatus, runtime.CapImageNoImplicitPull)
 	f := newFixture(ctx, t, engine)
 
@@ -219,17 +203,10 @@ func testContainerLifecycle(t *testing.T, connect Factory) {
 		t.Fatalf("labels did not round-trip: %+v", claim)
 	}
 
-	// A file copied before the start is visible to the process.
-	if err := f.containers.CopyToContainer(ctx, id, "/tmp", fileArchive(t, "copied.conf", "copied\n", 0o640)); err != nil {
-		t.Fatal(err)
-	}
 	if err := f.containers.StartContainer(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	f.waitState(id, runtime.ContainerRunning)
-	if result, out, _ := f.exec(id, "cat", "/tmp/copied.conf"); result.ExitCode != 0 || out != "copied\n" {
-		t.Fatalf("copied file = %q (exit %d)", out, result.ExitCode)
-	}
 
 	// A command exiting non-zero is a result; both streams stay separate.
 	result, out, errOut := f.exec(id, "sh", "-c", "echo out; echo err >&2; exit 3")
@@ -254,6 +231,37 @@ func testContainerLifecycle(t *testing.T, connect Factory) {
 	}
 	if _, err := f.containers.InspectContainer(ctx, id); !errors.Is(err, runtime.ErrNotFound) {
 		t.Fatalf("removed container: err = %v, want ErrNotFound", err)
+	}
+
+	// A container starts with its files: its main process reads them, as a
+	// user other than root although others have no right on them.
+	const first, second = "pass = \"s3cret\"\n\ttab, é, no newline at the end", "{\"protocol\": 1}\n"
+	files, err := f.containers.CreateContainer(ctx, runtime.ContainerSpec{Name: f.name("files"), Image: f.image,
+		Labels: f.labels(runtime.ResourceContainer, runtime.RoleJob), User: "nobody",
+		Cmd: []string{"sh", "-c", "[ $(id -u) != 0 ] && cat /opt/first.conf && printf '|' && cat /srv/second.json"},
+		Files: []runtime.File{{Dir: "/opt", Name: "first.conf", Mode: 0o640, Content: []byte(first)},
+			{Dir: "/srv", Name: "second.json", Mode: 0o640, Content: []byte(second)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.containers.StartContainer(ctx, files); err != nil {
+		t.Fatal(err)
+	}
+	info := f.waitState(files, runtime.ContainerExited)
+	var read, readErr bytes.Buffer
+	if err := f.containers.ContainerLogs(ctx, files, runtime.LogOptions{Tail: -1}, &read, &readErr); err != nil ||
+		info.ExitCode != 0 || read.String() != first+"|"+second {
+		t.Fatalf("files = %q, %q (exit %d), %v", read.String(), readErr.String(), info.ExitCode, err)
+	}
+
+	// Files that cannot be placed leave no container. An adapter may accept
+	// a directory the image does not have.
+	if id, err := f.containers.CreateContainer(ctx, runtime.ContainerSpec{Name: f.name("unplaced"), Image: f.image,
+		Labels: f.labels(runtime.ResourceContainer, runtime.RoleJob), Cmd: []string{"true"},
+		Files: []runtime.File{{Dir: "/absent/dir", Name: "a", Mode: 0o640, Content: []byte("a")}}}); err == nil {
+		t.Logf("the adapter places files in an absent directory (container %s)", id)
+	} else if _, err := f.containers.InspectContainer(ctx, f.name("unplaced")); !errors.Is(err, runtime.ErrNotFound) {
+		t.Fatalf("after files that cannot be placed: err = %v, want ErrNotFound", err)
 	}
 
 	// The exit status of the main process is observable after it exits.

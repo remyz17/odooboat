@@ -37,8 +37,8 @@ func (f *lifecycleFixture) testJob(result UpResult) envspec.Container {
 	}
 	image := f.engine.containers[f.name(result, runtime.RoleOdoo)].ImageID
 	return envspec.Container{Role: runtime.RoleJob,
-		Spec:  runtime.ContainerSpec{Name: name, Image: image, Labels: jobLabels(f.t, result.WorkspaceID, result.EnvironmentID)},
-		Files: []envspec.File{{Dir: envspec.RunDir, Name: envspec.RequestFile, Mode: 0o640, Content: []byte(`{}`)}}}
+		Spec: runtime.ContainerSpec{Name: name, Image: image, Labels: jobLabels(f.t, result.WorkspaceID, result.EnvironmentID),
+			Files: []runtime.File{{Dir: envspec.RunDir, Name: envspec.RequestFile, Mode: 0o640, Content: []byte(`{}`)}}}}
 }
 
 func stepOutputs(events []Event, stream Stream) string {
@@ -82,7 +82,7 @@ func TestRunJob(t *testing.T) {
 		}
 	}
 	if !copied {
-		t.Error("request.json was not copied")
+		t.Error("the job has no request.json")
 	}
 	if _, ok := f.engine.containers[job.Spec.Name]; ok {
 		t.Error("job container left")

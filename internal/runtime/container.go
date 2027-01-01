@@ -37,6 +37,14 @@ type PortBinding struct {
 	HostPort      int    `json:"hostPort"`
 }
 
+// File is a file a container starts with. Dir must exist in the image.
+type File struct {
+	Dir     string
+	Name    string
+	Mode    int64
+	Content []byte
+}
+
 // ContainerSpec is everything a container is created with. Creation never
 // pulls a missing image (capability image.no-implicit-pull).
 type ContainerSpec struct {
@@ -49,6 +57,9 @@ type ContainerSpec struct {
 	Network string
 	Mounts  []Mount
 	Ports   []PortBinding
+	// Files are there when the container starts, readable by its user
+	// (capability container.files).
+	Files []File
 }
 
 type ContainerState string
@@ -121,11 +132,12 @@ type ContainerStore interface {
 	// InspectContainer returns ErrNotFound for an absent container.
 	InspectContainer(ctx context.Context, nameOrID string) (ContainerInfo, error)
 	// CreateContainer returns the new container's ID, ErrConflict when the
-	// name is taken, and ErrImageNotFound when the image is absent.
+	// name is taken, and ErrImageNotFound when the image is absent. The
+	// container has the files of its specification when it starts: when they
+	// cannot be placed, it is removed and an error is returned (ADR 0005 A6.2).
+	// A caller cancelled while the engine creates it may still leave it, in
+	// state created: up replaces it, and the next operation removes a job.
 	CreateContainer(ctx context.Context, spec ContainerSpec) (string, error)
-	// CopyToContainer extracts a tar archive into dir, which must exist in
-	// the container's image (capability container.copy).
-	CopyToContainer(ctx context.Context, id, dir string, archive io.Reader) error
 	StartContainer(ctx context.Context, id string) error
 	// StopContainer sends the stop signal, then kills after grace.
 	StopContainer(ctx context.Context, id string, grace time.Duration) error
