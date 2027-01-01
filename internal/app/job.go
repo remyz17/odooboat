@@ -319,8 +319,8 @@ type stoppedRun struct {
 	Ran, ReadBack bool
 	URL           string
 	Problems      []string
-	// Err follows ADR 0013 A2.4: an interruption, then a server that is
-	// not ready, then the job's own error.
+	// Err follows ADR 0013 A4: an interruption, then the job's own error,
+	// then a server that is not ready, which is a problem when it is not Err.
 	Err error
 }
 
@@ -376,16 +376,16 @@ func (je jobEnvironment) runStopped(ctx context.Context, desired envspec.Desired
 	}
 	switch {
 	case interrupted:
-		if readyErr != nil {
-			result.Problems = append(result.Problems, readyErr.Error())
-		}
 		result.Err = ctx.Err()
+	case jobErr != nil:
+		result.Err = jobErr
 	case readyErr != nil:
 		result.Err = readyErr
-	case stopErr != nil:
-		result.Err = stopErr
 	default:
-		result.Err = jobErr
+		result.Err = stopErr
+	}
+	if readyErr != nil && result.Err != readyErr {
+		result.Problems = append(result.Problems, readyErr.Error())
 	}
 	return result
 }
