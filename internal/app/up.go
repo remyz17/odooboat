@@ -623,7 +623,9 @@ func planUp(d envspec.Desired, o observed, id envspec.Identity) ([]step, error) 
 		}
 		s.existing = existing.ID
 		switch {
-		case ownership.Spec != c.Hash || existing.State == runtime.ContainerOther:
+		// One that never started may lack its files: the copy failed, or the
+		// process was killed before it. It holds no data.
+		case ownership.Spec != c.Hash, existing.State == runtime.ContainerOther, existing.State == runtime.ContainerCreated:
 			s.action = ActionReplaced
 		case existing.State == runtime.ContainerRunning:
 			s.action = ActionKept

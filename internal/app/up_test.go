@@ -32,6 +32,8 @@ type resourceEngine struct {
 	// container of that role stop as soon as it starts.
 	probeExit   int
 	exitOnStart runtime.Role
+	// startFails makes the start of a container of that role fail.
+	startFails runtime.Role
 	// probeOdoo, when set, answers Odoo's readiness probes instead.
 	probeOdoo func() (report string, exit int)
 	logCalls  []logCall
@@ -215,8 +217,11 @@ func (e *resourceEngine) StartContainer(_ context.Context, id string) error {
 	if c == nil {
 		return fmt.Errorf("%w: %s", runtime.ErrNotFound, id)
 	}
-	c.State = runtime.ContainerRunning
 	role := runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role
+	if role != "" && role == e.startFails {
+		return errors.New("address already in use")
+	}
+	c.State = runtime.ContainerRunning
 	if role != "" && role == e.exitOnStart {
 		c.State, c.ExitCode = runtime.ContainerExited, 1
 	}
@@ -673,6 +678,50 @@ func TestUpRequiresCapabilitiesBeforeBuilding(t *testing.T) {
 
 const fixedPort = "environments:\n  default:\n    httpPort: 18069\n"
 
+// A container that never started may lack its files: the copy failed, or the
+// process was killed before it.
+func TestUpReplacesAContainerThatNeverStarted(t *testing.T) {
+	for _, failing := range []string{"copy", "start"} {
+		t.Run(failing, func(t *testing.T) {
+			engine := newResourceEngine(t)
+			f := newLifecycle(t, engine, "")
+			f.mustUp()
+			if _, err := f.service.Down(context.Background(), DownRequest{Selector: f.selector, Wait: WaitOptions{Policy: WaitFailFast}}); err != nil {
+				t.Fatal(err)
+			}
+			odoo := func() *runtime.ContainerInfo {
+				for _, c := range engine.containers {
+					if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RoleOdoo {
+						return c
+					}
+				}
+				return nil
+			}
+			if failing == "copy" {
+				engine.failures = map[string]error{"copy": errors.New("connection lost")}
+			} else {
+				engine.startFails = runtime.RoleOdoo // e.g. its host port is in use
+			}
+			if _, err := f.up(false); err == nil {
+				t.Fatal("up succeeded")
+			}
+			left := odoo()
+			if left == nil || left.State != runtime.ContainerCreated {
+				t.Fatalf("left = %+v, want a created container", left)
+			}
+			engine.failures, engine.startFails = nil, ""
+			result := f.mustUp()
+			now := odoo()
+			if got := actions(result)[runtime.RoleOdoo]; got != ActionReplaced || now.ID == left.ID {
+				t.Errorf("odoo %s, container %s then %s", got, left.ID, now.ID)
+			}
+			if conf := engine.copied[now.ID][envspec.RunDir+"/"+envspec.ConfFile]; len(conf) == 0 {
+				t.Error("the running container has no odoo.conf")
+			}
+		})
+	}
+}
+
 func TestUpPublishesTheConfiguredPort(t *testing.T) {
 	f := newLifecycle(t, newResourceEngine(t), fixedPort)
 	result := f.mustUp()
@@ -788,7 +837,7 @@ func TestPlanUpTable(t *testing.T) {
 	odoo := desired.Odoo
 	for state, want := range map[runtime.ContainerState]Action{
 		runtime.ContainerRunning: ActionKept, runtime.ContainerExited: ActionStarted,
-		runtime.ContainerCreated: ActionStarted, runtime.ContainerOther: ActionReplaced,
+		runtime.ContainerCreated: ActionReplaced, runtime.ContainerOther: ActionReplaced,
 	} {
 		o := empty
 		o.containers = map[string]*runtime.ContainerInfo{odoo.Spec.Name: {ID: "x", Name: odoo.Spec.Name, Labels: odoo.Spec.Labels, State: state}}
