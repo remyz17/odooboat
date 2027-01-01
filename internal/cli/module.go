@@ -94,7 +94,8 @@ func newModuleTestCommand(deps Dependencies, global *globalFlags) *cobra.Command
 			"installed: it is updated, and Odoo is stopped during the run.\n\n" +
 			"Only the modules that the run installs or updates are tested: --tags cannot select\n" +
 			"tests of another module already installed on the --database.\n\n" +
-			"Tests that need a browser are skipped, and the result lists them.",
+			"Tests that need a browser are skipped, and the result lists them. A run without\n" +
+			"any test fails.",
 		Args: moduleArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch {

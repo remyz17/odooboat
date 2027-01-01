@@ -60,12 +60,12 @@ For `module` commands, stdout holds a result even when the command fails. Read i
 - `error`: the exception that stopped the run, with its traceback.
 - `failures` (test): one entry per failed test, with `file`, `line`, `message`, `traceback`.
 - `messages`: warnings and errors Odoo logged.
-- `totals.run` (test): **a module without tests gives `ok: true` and `run: 0`**. Do not report that as passing tests.
+- `totals.run` (test): how many tests ran. When none did, the command fails with "no test ran": the module has no tests, or Odoo does not find them. With several modules, `warnings` names those without tests.
 - `skips` (test): tests that need a browser are skipped. Say so when they matter to the change.
 
 | Exit | Meaning | What to do |
 | --- | --- | --- |
-| 1 | Tests, module, database, or confirmation failed | Read the result and the `code` |
+| 1 | Tests, module, database, or confirmation failed, or no test ran | Read the result and the `code` |
 | 2 | Wrong usage | `--help` |
 | 3 | Invalid configuration | [references/configuration.md](references/configuration.md) |
 | 4 | Workspace state problem | `odooboat workspace show`, then `odooboat environment show` |
