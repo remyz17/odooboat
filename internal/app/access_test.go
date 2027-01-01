@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,19 +41,46 @@ func TestAccessStoppedContainer(t *testing.T) {
 	f := newLifecycle(t, newResourceEngine(t), "")
 	first := f.mustUp()
 	odoo := f.engine.containers[f.name(first, runtime.RoleOdoo)]
-	odoo.State, odoo.ExitCode = runtime.ContainerExited, 3
+	odoo.State, odoo.ExitCode = runtime.ContainerExited, new(3)
 
 	bound, release, err := f.service.connectBound(context.Background(), f.selector)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	_, err = bound.running(context.Background(), runtime.RoleOdoo)
-	if !errors.Is(err, ErrNotRunning) || !strings.Contains(err.Error(), "exited") || Hint(err) != "run odooboat up; odooboat logs odoo shows why it stopped" {
-		t.Fatalf("running(odoo) = %v, want ErrNotRunning mentioning exited and odooboat up", err)
+	for _, tc := range []struct {
+		code *int
+		want string
+	}{{new(3), "has exited with code 3"}, {new(0), "has exited with code 0"}, {nil, "has exited"}} {
+		odoo.ExitCode = tc.code
+		_, err = bound.running(context.Background(), runtime.RoleOdoo)
+		if !errors.Is(err, ErrNotRunning) || !strings.HasSuffix(err.Error(), tc.want) || Hint(err) != "run odooboat up; odooboat logs odoo shows why it stopped" {
+			t.Fatalf("running(odoo) = %v, want ErrNotRunning ending with %q and odooboat up", err, tc.want)
+		}
 	}
 	if _, err := f.logs(runtime.RoleOdoo, runtime.LogOptions{Tail: 5}); err != nil {
 		t.Fatalf("logs of an exited container: %v", err)
+	}
+}
+
+func TestStatusExitCode(t *testing.T) {
+	f := newLifecycle(t, newResourceEngine(t), "")
+	name := f.name(f.mustUp(), runtime.RoleOdoo)
+	odoo := f.engine.containers[name]
+	odoo.State = runtime.ContainerExited
+	for _, tc := range []struct {
+		code *int
+		want string
+	}{{new(3), "exited (3)"}, {new(0), "exited (0)"}, {nil, "exited"}} {
+		odoo.ExitCode = tc.code
+		status, err := f.service.Status(context.Background(), StatusRequest{Selector: f.selector})
+		if err != nil {
+			t.Fatal(err)
+		}
+		i := slices.IndexFunc(status.Resources, func(r ResourceReport) bool { return r.Name == name })
+		if i < 0 || status.Resources[i].State != tc.want {
+			t.Errorf("resources = %+v, want odoo %q", status.Resources, tc.want)
+		}
 	}
 }
 

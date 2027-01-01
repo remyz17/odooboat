@@ -85,7 +85,7 @@ func (e *Engine) InspectContainer(ctx context.Context, nameOrID string) (runtime
 		case container.StateRunning:
 			info.State = runtime.ContainerRunning
 		case container.StateExited:
-			info.State, info.ExitCode = runtime.ContainerExited, c.State.ExitCode
+			info.State, info.ExitCode = runtime.ContainerExited, &c.State.ExitCode
 		}
 	}
 	if c.NetworkSettings != nil {
@@ -172,6 +172,38 @@ func (e *Engine) StartContainer(ctx context.Context, id string) error {
 		return classify(err, "start container %s", id)
 	}
 	return nil
+}
+
+// exitPoll is how often RunContainer looks for the exit of a container whose
+// logs ended.
+const exitPoll = 100 * time.Millisecond
+
+// RunContainer follows the logs, which the engine keeps from the start:
+// nothing is lost between the start and the first read.
+func (e *Engine) RunContainer(ctx context.Context, id string, stdout, stderr io.Writer) (int, error) {
+	if err := e.StartContainer(ctx, id); err != nil {
+		return 0, err
+	}
+	if err := e.ContainerLogs(ctx, id, runtime.LogOptions{Follow: true, Tail: -1}, stdout, stderr); err != nil {
+		return 0, err
+	}
+	// The logs may end just before the state changes.
+	for {
+		info, err := e.InspectContainer(ctx, id)
+		switch {
+		case err != nil:
+			return 0, err
+		case info.ExitCode != nil:
+			return *info.ExitCode, nil
+		case info.State != runtime.ContainerRunning:
+			return 0, fmt.Errorf("container %s has no exit code (state %s)", id, info.State)
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(exitPoll):
+		}
+	}
 }
 
 func (e *Engine) StopContainer(ctx context.Context, id string, grace time.Duration) error {

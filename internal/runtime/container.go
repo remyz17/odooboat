@@ -79,8 +79,9 @@ type ContainerInfo struct {
 	ImageID string
 	Labels  map[string]string
 	State   ContainerState
-	// ExitCode is meaningful when State is exited (container.exit-status).
-	ExitCode int
+	// ExitCode is set when State is exited and the engine reports it
+	// (container.exit-status); nil means unknown, never 0 (ADR 0005 A6.4).
+	ExitCode *int
 	// Ports lists the published bindings as the engine applied them.
 	Ports []PortBinding
 }
@@ -139,6 +140,13 @@ type ContainerStore interface {
 	// state created: up replaces it, and the next operation removes a job.
 	CreateContainer(ctx context.Context, spec ContainerSpec) (string, error)
 	StartContainer(ctx context.Context, id string) error
+	// RunContainer starts a created container, writes its output as it
+	// arrives, each stream to its writer, and returns its exit code once it
+	// exited (container.run-attached). A nonzero code is a result; an error
+	// means the outcome is unknown, and a writer's error is found with
+	// errors.Is. Cancelling ctx stops observation only: after any error the
+	// container may still run, and the caller stops it (ADR 0005 A6.3).
+	RunContainer(ctx context.Context, id string, stdout, stderr io.Writer) (int, error)
 	// StopContainer sends the stop signal, then kills after grace.
 	StopContainer(ctx context.Context, id string, grace time.Duration) error
 	// RemoveContainer removes a stopped container. It never removes volumes.

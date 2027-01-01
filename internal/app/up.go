@@ -197,7 +197,7 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	required := []runtime.Capability{
 		runtime.CapImageBuild, runtime.CapImageNoImplicitPull, runtime.CapLabelsContainer, runtime.CapLabelsVolume,
 		runtime.CapLabelsNetwork, runtime.CapNetworkPrivate, runtime.CapNetworkNames, runtime.CapVolumePersistent,
-		runtime.CapContainerFiles, runtime.CapPortPublish, runtime.CapContainerExitStatus,
+		runtime.CapContainerFiles, runtime.CapPortPublish,
 	}
 	if needsBindMounts(cfg) {
 		required = append(required, runtime.CapMountBind)
@@ -793,8 +793,12 @@ func waitReady(ctx context.Context, containers runtime.ContainerStore, c *envspe
 			return err
 		}
 		if info.State != runtime.ContainerRunning {
-			return notReady(ctx, containers, info.ID, c.Role, wait, fmt.Sprintf("%s container %s stopped (state %s, exit code %d)",
-				c.Role, c.Spec.Name, info.State, info.ExitCode))
+			state := string(info.State)
+			if info.ExitCode != nil {
+				state += ", exit code " + strconv.Itoa(*info.ExitCode)
+			}
+			return notReady(ctx, containers, info.ID, c.Role, wait,
+				fmt.Sprintf("%s container %s stopped (state %s)", c.Role, c.Spec.Name, state))
 		}
 		var report bytes.Buffer
 		result, err := containers.ExecContainer(ctx, info.ID, runtime.ExecRequest{

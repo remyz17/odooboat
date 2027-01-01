@@ -151,8 +151,8 @@ func (b boundEnvironment) running(ctx context.Context, role runtime.Role) (runti
 	}
 	if c.State != runtime.ContainerRunning {
 		state := string(c.State)
-		if c.State == runtime.ContainerExited {
-			state += " with code " + strconv.Itoa(c.ExitCode)
+		if c.ExitCode != nil {
+			state += " with code " + strconv.Itoa(*c.ExitCode)
 		}
 		return c, WithHint(fmt.Errorf("%w: the %s container of environment %q has %s",
 			ErrNotRunning, role, b.cfg.EnvironmentName, state),

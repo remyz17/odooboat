@@ -145,6 +145,14 @@ func (f *fixture) waitState(id string, want runtime.ContainerState) runtime.Cont
 	}
 }
 
+// exitCode is the exit code of info as text, "unknown" without one.
+func exitCode(info runtime.ContainerInfo) string {
+	if info.ExitCode == nil {
+		return "unknown"
+	}
+	return strconv.Itoa(*info.ExitCode)
+}
+
 func (f *fixture) cleanup() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -250,8 +258,8 @@ func testContainerLifecycle(t *testing.T, connect Factory) {
 	info := f.waitState(files, runtime.ContainerExited)
 	var read, readErr bytes.Buffer
 	if err := f.containers.ContainerLogs(ctx, files, runtime.LogOptions{Tail: -1}, &read, &readErr); err != nil ||
-		info.ExitCode != 0 || read.String() != first+"|"+second {
-		t.Fatalf("files = %q, %q (exit %d), %v", read.String(), readErr.String(), info.ExitCode, err)
+		exitCode(info) != "0" || read.String() != first+"|"+second {
+		t.Fatalf("files = %q, %q (exit %s), %v", read.String(), readErr.String(), exitCode(info), err)
 	}
 
 	// Files that cannot be placed leave no container. An adapter may accept
@@ -269,8 +277,8 @@ func testContainerLifecycle(t *testing.T, connect Factory) {
 	if err := f.containers.StartContainer(ctx, exits); err != nil {
 		t.Fatal(err)
 	}
-	if info := f.waitState(exits, runtime.ContainerExited); info.ExitCode != 7 {
-		t.Fatalf("exit code = %d, want 7", info.ExitCode)
+	if info := f.waitState(exits, runtime.ContainerExited); exitCode(info) != "7" {
+		t.Fatalf("exit code = %s, want 7", exitCode(info))
 	}
 	var logs bytes.Buffer
 	if err := f.containers.ContainerLogs(ctx, exits, runtime.LogOptions{Tail: 5}, &logs, &logs); err != nil || !strings.Contains(logs.String(), "last line") {

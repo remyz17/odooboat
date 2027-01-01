@@ -31,6 +31,8 @@ type resourceEngine struct {
 	// container of that role stop as soon as it starts.
 	probeExit   int
 	exitOnStart runtime.Role
+	// exitUnknown makes that container stop without an exit code.
+	exitUnknown bool
 	// startFails makes the start of a container of that role fail.
 	startFails runtime.Role
 	// probeOdoo, when set, answers Odoo's readiness probes instead.
@@ -53,22 +55,15 @@ type resourceEngine struct {
 	sessionOutput func(runtime.ExecRequest) (stdout, stderr string, code int)
 	// failures makes the named calls fail (see failingCalls).
 	failures map[string]error
-	// jobRun, when set, runs a started container of role job: its outputs
-	// are what ContainerLogs of the job writes, and it exits with exit.
-	// jobBlock, when set, holds a job's logs until it is closed or the
-	// context ends, with the job running meanwhile.
-	jobRun     func(spec runtime.ContainerSpec, files map[string][]byte) (stdout, stderr string, exit int)
-	jobBlock   chan struct{}
-	jobOutputs map[string]fakeJobOutput
-	specs      map[string]runtime.ContainerSpec // by container ID
+	// jobRun is what RunContainer runs: it writes its outputs and returns
+	// exit. jobBlock, when set, holds the run until it is closed or the
+	// context ends, with the container running meanwhile.
+	jobRun   func(spec runtime.ContainerSpec, files map[string][]byte) (stdout, stderr string, exit int)
+	jobBlock chan struct{}
+	specs    map[string]runtime.ContainerSpec // by container ID
 	// cluster answers psql when execOutput is nil, so that up can prepare
 	// the cluster in tests that are not about databases.
 	cluster *pgFake
-}
-
-type fakeJobOutput struct {
-	stdout, stderr string
-	exit           int
 }
 
 func (e *resourceEngine) injected(call string) error { return e.failures[call] }
@@ -82,11 +77,12 @@ var lifecycleCapabilities = runtime.Capabilities{
 	runtime.CapEngineIdentity, runtime.CapImageBuild, runtime.CapImagePull, runtime.CapImageNoImplicitPull,
 	runtime.CapLabelsContainer, runtime.CapLabelsVolume, runtime.CapLabelsNetwork, runtime.CapLabelsFilter,
 	runtime.CapNetworkPrivate, runtime.CapNetworkNames, runtime.CapVolumePersistent, runtime.CapMountBind,
-	runtime.CapContainerExitStatus, runtime.CapContainerFiles, runtime.CapPortPublish, runtime.CapPortPublishFixed,
+	runtime.CapContainerFiles, runtime.CapPortPublish, runtime.CapPortPublishFixed,
 }
 
-// accessCapabilities adds what logs and sessions need (ADR 0010 §8).
-var accessCapabilities = append(slices.Clone(lifecycleCapabilities), runtime.CapLogsFollow, runtime.CapLogsFollowEnds,
+// accessCapabilities adds what logs and sessions need (ADR 0010 §8), and jobs
+// (ADR 0005 A6.3).
+var accessCapabilities = append(slices.Clone(lifecycleCapabilities), runtime.CapContainerRunAttached, runtime.CapLogsFollow, runtime.CapLogsFollowEnds,
 	runtime.CapLogsBoundedSince, runtime.CapLogsSeparateStreams, runtime.CapLogsSourceTimes,
 	runtime.CapExecTTY, runtime.CapExecResize, runtime.CapExecSignal, runtime.CapExecCancelConfirmed)
 
@@ -134,6 +130,18 @@ func (e *resourceEngine) byID(id string) *runtime.ContainerInfo {
 		}
 	}
 	return nil
+}
+
+// odooName is the name of the only odoo container.
+func (e *resourceEngine) odooName(t *testing.T) string {
+	t.Helper()
+	for name, c := range e.containers {
+		if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RoleOdoo {
+			return name
+		}
+	}
+	t.Fatal("no odoo container")
+	return ""
 }
 
 func (e *resourceEngine) ListContainers(_ context.Context, filter runtime.LabelFilter) ([]runtime.ContainerInfo, error) {
@@ -209,20 +217,34 @@ func (e *resourceEngine) StartContainer(_ context.Context, id string) error {
 	}
 	c.State = runtime.ContainerRunning
 	if role != "" && role == e.exitOnStart {
-		c.State, c.ExitCode = runtime.ContainerExited, 1
-	}
-	if role == runtime.RoleJob && e.jobRun != nil {
-		stdout, stderr, exit := e.jobRun(e.specs[id], e.copied[id])
-		if e.jobOutputs == nil {
-			e.jobOutputs = map[string]fakeJobOutput{}
-		}
-		e.jobOutputs[id] = fakeJobOutput{stdout, stderr, exit}
-		if e.jobBlock == nil {
-			c.State, c.ExitCode = runtime.ContainerExited, exit
+		c.State, c.ExitCode = runtime.ContainerExited, new(1)
+		if e.exitUnknown {
+			c.ExitCode = nil
 		}
 	}
 	e.record("start %s", c.Name)
 	return nil
+}
+
+func (e *resourceEngine) RunContainer(ctx context.Context, id string, stdout, stderr io.Writer) (int, error) {
+	if err := e.StartContainer(ctx, id); err != nil {
+		return 0, err
+	}
+	out, errOut, exit := e.jobRun(e.specs[id], e.copied[id])
+	if e.jobBlock != nil {
+		select {
+		case <-e.jobBlock:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	_, _ = io.WriteString(stderr, errOut)
+	if _, err := io.WriteString(stdout, out); err != nil {
+		return 0, fmt.Errorf("read output of container %s: %w", id, err)
+	}
+	c := e.byID(id)
+	c.State, c.ExitCode = runtime.ContainerExited, &exit
+	return exit, nil
 }
 
 func (e *resourceEngine) StopContainer(_ context.Context, id string, _ time.Duration) error {
@@ -239,6 +261,9 @@ func (e *resourceEngine) RemoveContainer(_ context.Context, id string) error {
 	c := e.byID(id)
 	if c == nil {
 		return fmt.Errorf("%w: %s", runtime.ErrNotFound, id)
+	}
+	if c.State == runtime.ContainerRunning {
+		return fmt.Errorf("%w: container %s is running", runtime.ErrConflict, c.Name)
 	}
 	delete(e.containers, c.Name)
 	e.record("remove %s", c.Name)
@@ -298,25 +323,11 @@ func (e *resourceEngine) ExecContainer(ctx context.Context, id string, req runti
 	return runtime.ExecResult{ExitCode: code}, nil
 }
 
-func (e *resourceEngine) ContainerLogs(ctx context.Context, id string, opts runtime.LogOptions, stdout, stderr io.Writer) error {
-	c := e.byID(id)
-	if c == nil {
+func (e *resourceEngine) ContainerLogs(_ context.Context, id string, opts runtime.LogOptions, stdout, stderr io.Writer) error {
+	if e.byID(id) == nil {
 		return fmt.Errorf("%w: %s", runtime.ErrNotFound, id)
 	}
 	e.logCalls = append(e.logCalls, logCall{id: id, opts: opts})
-	if out, ok := e.jobOutputs[id]; ok {
-		if e.jobBlock != nil && c.State == runtime.ContainerRunning {
-			select {
-			case <-e.jobBlock:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-			c.State, c.ExitCode = runtime.ContainerExited, out.exit
-		}
-		_, _ = io.WriteString(stderr, out.stderr)
-		_, err := io.WriteString(stdout, out.stdout)
-		return err
-	}
 	_, err := io.WriteString(stderr, "fatal: database is gone\n")
 	return err
 }
@@ -610,6 +621,15 @@ func TestUpReportsNotReadyWithLogs(t *testing.T) {
 	if !errors.Is(err, ErrNotReady) || !strings.Contains(err.Error(), "stopped") ||
 		!strings.Contains(err.Error(), "completed before the failure") {
 		t.Fatalf("stopped odoo: %v", err)
+	}
+
+	stopped := "odoo container " + f.engine.odooName(t) + " stopped "
+	if !strings.Contains(err.Error(), stopped+"(state exited, exit code 1)") {
+		t.Errorf("err = %v", err)
+	}
+	engine.exitUnknown = true
+	if _, err := f.up(false); !errors.Is(err, ErrNotReady) || !strings.Contains(err.Error(), stopped+"(state exited)") {
+		t.Errorf("without an exit code: %v", err)
 	}
 
 	engine = newResourceEngine(t)

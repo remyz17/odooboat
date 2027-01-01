@@ -160,6 +160,25 @@ func TestUpRemovesLeftoverJob(t *testing.T) {
 	}
 }
 
+// A job needs its run to the end, and neither the logs nor an exit code kept
+// by the engine (ADR 0005 A6.3).
+func TestModuleRequiresRunAttached(t *testing.T) {
+	without := func(caps ...runtime.Capability) runtime.Capabilities {
+		return slices.DeleteFunc(slices.Clone(accessCapabilities), func(c runtime.Capability) bool { return slices.Contains(caps, c) })
+	}
+	f := newModuleFixture(t)
+	f.engine.capabilities = without(runtime.CapContainerRunAttached)
+	f.engine.calls = nil
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale"); !errors.Is(err, ErrRuntimeUnsupported) ||
+		!strings.Contains(err.Error(), "container.run-attached") || len(f.engine.calls) != 0 {
+		t.Fatalf("err = %v, calls = %v", err, f.engine.calls)
+	}
+	f.engine.capabilities = without(runtime.CapContainerExitStatus, runtime.CapLogsFollow, runtime.CapLogsFollowEnds, runtime.CapLogsSeparateStreams)
+	if _, err := f.run(context.Background(), ModuleActionUpdate, "demo", "sale"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunJobStartFailsStopsTheJob(t *testing.T) {
 	f := newLifecycle(t, newResourceEngine(t), "")
 	result := f.mustUp()
