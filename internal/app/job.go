@@ -82,39 +82,16 @@ func runJob(ctx context.Context, containers runtime.ContainerStore, job envspec.
 		}
 		_ = ignoreNotFound(containers.RemoveContainer(cleanup, id))
 	}()
-	if err := containers.StartContainer(ctx, id); err != nil {
-		return jobOutput{}, err
-	}
 	stdout := &limitedBuffer{max: maxJobResult}
-	err = containers.ContainerLogs(ctx, id, runtime.LogOptions{Follow: true, Tail: -1}, stdout, stepWriter{run, StreamStderr})
-	var info runtime.ContainerInfo
-	if err == nil {
-		info, err = waitExited(ctx, containers, id)
-	}
-	if err == nil {
+	code, err := containers.RunContainer(ctx, id, stdout, stepWriter{run, StreamStderr})
+	switch {
+	case err == nil:
 		finished = true
-		return jobOutput{Stdout: stdout.buf.Bytes(), ExitCode: info.ExitCode}, nil
-	}
-	if ctx.Err() != nil {
+		return jobOutput{Stdout: stdout.buf.Bytes(), ExitCode: code}, nil
+	case ctx.Err() != nil:
 		return jobOutput{}, ctx.Err()
 	}
 	return jobOutput{}, err
-}
-
-// waitExited inspects container id until it no longer runs; the logs of a
-// followed container may end just before its state changes.
-func waitExited(ctx context.Context, containers runtime.ContainerStore, id string) (runtime.ContainerInfo, error) {
-	for {
-		info, err := containers.InspectContainer(ctx, id)
-		if err != nil || info.State != runtime.ContainerRunning {
-			return info, err
-		}
-		select {
-		case <-ctx.Done():
-			return info, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
 }
 
 // leftoverJob is the job container of a run that died: under the lock, no
@@ -238,8 +215,8 @@ func (s WorkspaceService) openJobEnvironment(ctx context.Context, env LockedEnvi
 		return je, err
 	}
 	required := []runtime.Capability{
-		runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerFiles, runtime.CapContainerExitStatus,
-		runtime.CapLogsFollow, runtime.CapLogsFollowEnds, runtime.CapLogsSeparateStreams,
+		runtime.CapLabelsContainer, runtime.CapLabelsFilter, runtime.CapContainerFiles,
+		runtime.CapContainerRunAttached,
 	}
 	if needsBindMounts(env.Config) {
 		required = append(required, runtime.CapMountBind)

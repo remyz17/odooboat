@@ -37,6 +37,9 @@ const (
 	// CapContainerFiles: a container starts with the files of its
 	// specification, readable by its user (ADR 0005 A6.2).
 	CapContainerFiles Capability = "container.files"
+	// CapContainerRunAttached: a container runs to its end with its output
+	// followed, its streams apart and its exit code known (ADR 0005 A6.3).
+	CapContainerRunAttached Capability = "container.run-attached"
 	// CapPortPublish: a container port can be published on a host address,
 	// with the engine choosing the port (ADR 0009 §6).
 	CapPortPublish Capability = "port.publish"

@@ -237,8 +237,8 @@ func (s WorkspaceService) Status(ctx context.Context, req StatusRequest) (Status
 	}
 	for _, c := range containers {
 		state := string(c.State)
-		if c.State == runtime.ContainerExited {
-			state += " (" + strconv.Itoa(c.ExitCode) + ")"
+		if c.ExitCode != nil {
+			state += " (" + strconv.Itoa(*c.ExitCode) + ")"
 		}
 		report(runtime.ResourceContainer, c.Name, state, c.Labels)
 		claim := runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels)

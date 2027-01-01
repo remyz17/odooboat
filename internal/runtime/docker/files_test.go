@@ -17,7 +17,8 @@ import (
 	"github.com/remyz17/odooboat/internal/runtime"
 )
 
-// fakeDaemon answers the calls of CreateContainer and records them.
+// fakeDaemon answers the calls of CreateContainer, and of other, and
+// records them.
 type fakeDaemon struct {
 	mu    sync.Mutex
 	calls []string
@@ -28,6 +29,9 @@ type fakeDaemon struct {
 	// onCopy, when set, runs when a copy arrives, which then never ends
 	// before the client gives up.
 	onCopy func()
+	// other, when set, answers the calls CreateContainer does not make, and
+	// returns whether it did.
+	other func(w http.ResponseWriter, method, path string) bool
 }
 
 func (d *fakeDaemon) record(call string) {
@@ -44,6 +48,7 @@ func (d *fakeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"message":"injected"}`)
 	}
 	switch {
+	case d.other != nil && d.other(w, r.Method, path):
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "images/"):
 		fmt.Fprint(w, `{"Id":"sha256:image"}`)
 	case r.Method == http.MethodPost && path == "containers/create":

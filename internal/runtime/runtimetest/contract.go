@@ -44,7 +44,7 @@ func Run(t *testing.T, connect Factory, hooks Hooks) {
 	t.Run("network and volume", func(t *testing.T) { testNetworkAndVolume(t, connect) })
 	t.Run("fixed port", func(t *testing.T) { testFixedPort(t, connect) })
 	t.Run("logs", func(t *testing.T) { testLogs(t, connect) })
-	t.Run("job streams and exit status", func(t *testing.T) { testJobStreams(t, connect) })
+	t.Run("run to the end", func(t *testing.T) { testRunContainer(t, connect) })
 	t.Run("sessions", func(t *testing.T) { testSessions(t, connect) })
 	t.Run("image pull", func(t *testing.T) { testPull(t, connect, hooks) })
 }
