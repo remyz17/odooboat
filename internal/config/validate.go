@@ -65,6 +65,11 @@ func validateUserDocument(doc *loaded[UserDocument]) error {
 			if (entry.Context == "") == (entry.Socket == "") {
 				c.addField(ErrAuthored, FieldPath(authored), ref.ref(authored),
 					"docker and podman connections require exactly one of context or socket", "", "")
+			} else if socketIsURL(entry.Socket) {
+				if _, problem := unixSocketPath(entry.Socket); problem != "" {
+					c.addField(ErrAuthored, FieldPath(authored+".socket"), ref.ref(authored+".socket"),
+						problem, entry.Socket, "a path, or unix:///path/to/docker.sock")
+				}
 			}
 		case RuntimeKindApple:
 			if entry.Context != "" || entry.Socket != "" {

@@ -245,6 +245,10 @@ func TestRuntimeConnectionLocators(t *testing.T) {
 		{"podman requires a locator", "schema: 1\nruntimeConnections:\n  local:\n    kind: podman\n", "exactly one"},
 		{"apple rejects a context", "schema: 1\nruntimeConnections:\n  local:\n    kind: apple\n    context: local\n", "local runtime"},
 		{"apple rejects a socket", "schema: 1\nruntimeConnections:\n  local:\n    kind: apple\n    socket: /tmp/apple.sock\n", "local runtime"},
+		{"a tcp endpoint", "schema: 1\nruntimeConnections:\n  local:\n    kind: docker\n    socket: tcp://127.0.0.1:2375\n", "unix socket"},
+		{"an ssh endpoint", "schema: 1\nruntimeConnections:\n  local:\n    kind: podman\n    socket: ssh://user@host/run/podman.sock\n", "unix socket"},
+		{"a relative unix URL", "schema: 1\nruntimeConnections:\n  local:\n    kind: docker\n    socket: unix://docker.sock\n", "absolute path"},
+		{"a unix URL without a path", "schema: 1\nruntimeConnections:\n  local:\n    kind: docker\n    socket: \"unix:docker.sock\"\n", "absolute path"},
 	}
 	project := "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n"
 	for _, tc := range tests {
@@ -259,13 +263,16 @@ func TestRuntimeConnectionLocators(t *testing.T) {
 
 func TestUnixSocketNormalization(t *testing.T) {
 	project := "schema: 1\nproject:\n  name: demo\n  odooVersion: \"18.0\"\n  runtimeConnection: local\n"
-	user := "schema: 1\nruntimeConnections:\n  local:\n    kind: docker\n    socket: unix:///var/run/../run/docker.sock\n"
-	result, err := resolveDocuments(t, project, user)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Config.RuntimeConnection.Socket != "unix:///var/run/docker.sock" {
-		t.Fatalf("socket = %q", result.Config.RuntimeConnection.Socket)
+	// A path and its URL are the same socket, so the same connection.
+	for _, socket := range []string{"unix:///var/run/../run/docker.sock", "/var/run/../run/docker.sock"} {
+		user := "schema: 1\nruntimeConnections:\n  local:\n    kind: docker\n    socket: " + socket + "\n"
+		result, err := resolveDocuments(t, project, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Config.RuntimeConnection.Socket != "unix:///var/run/docker.sock" {
+			t.Errorf("%s: socket = %q", socket, result.Config.RuntimeConnection.Socket)
+		}
 	}
 }
 

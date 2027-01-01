@@ -24,7 +24,7 @@ runtimeConnections:
     context: default
 ```
 
-`DOCKER_HOST` and `DOCKER_CONTEXT` are ignored. To name a socket instead of a context, write it as a URL, `socket: unix:///path/to/docker.sock`: a plain path passes `config validate` but fails on `up`.
+`DOCKER_HOST` and `DOCKER_CONTEXT` are ignored. To name a socket instead of a context, write `socket: /path/to/docker.sock`. Only local unix sockets work, not `tcp://` or `ssh://`.
 
 Get the connection right before the first `up`. An environment stays bound to the connection it was first used with, and a later change is refused with exit 4 ("runtime binding conflicts"). If that happens, show the user `odooboat environment show` and let them decide.
 

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 type Options struct {
@@ -344,15 +345,39 @@ func resolveRuntimeConnection(user *loaded[UserDocument], name string) ResolvedR
 	return resolved
 }
 
+// normalizeSocket gives a socket its one form, a unix:// URL, so that a path
+// and its URL are the same connection.
 func normalizeSocket(base, value string) string {
-	if value == "" {
+	switch {
+	case value == "":
 		return ""
+	case socketIsURL(value):
+		if path, problem := unixSocketPath(value); problem == "" {
+			return "unix://" + filepath.Clean(path)
+		}
+		return value // validateUserDocument refuses it
 	}
+	return "unix://" + resolveRelative(base, value)
+}
+
+// socketIsURL tells an authored endpoint from a plain path.
+func socketIsURL(value string) bool {
+	return strings.Contains(value, "://") || strings.HasPrefix(value, "unix:")
+}
+
+// unixSocketPath is the path of an authored unix:// URL, or what is wrong
+// with it: no runtime adapter reaches anything else (ADR 0005 §7).
+func unixSocketPath(value string) (path, problem string) {
 	parsed, err := url.Parse(value)
-	if err == nil && parsed.Scheme == "unix" && parsed.Host == "" && parsed.Path != "" {
-		return "unix://" + filepath.Clean(parsed.Path)
+	switch {
+	case err != nil:
+		return "", "socket is not a valid URL"
+	case parsed.Scheme != "unix":
+		return "", "only a local unix socket is supported, not " + parsed.Scheme + "://"
+	case parsed.Host != "" || !filepath.IsAbs(parsed.Path):
+		return "", "a unix:// socket needs an absolute path"
 	}
-	return resolveRelative(base, value)
+	return parsed.Path, ""
 }
 
 func resolvePreferences(prov Provenance, user *loaded[UserDocument]) ResolvedPreferences {

@@ -101,3 +101,24 @@ func NewUUID() (string, error) {
 func ValidUUID(value string) bool { return uuidPattern.MatchString(value) }
 
 func (c Connection) Equal(other Connection) bool { return c == other }
+
+// String names the connection and where it leads: two connections may differ
+// by that only.
+func (c Connection) String() string {
+	where := c.Kind
+	switch {
+	case c.Context != "":
+		where += " context " + c.Context
+	case c.Socket != "":
+		where += " socket " + c.Socket
+	}
+	return fmt.Sprintf("%q (%s)", c.Alias, where)
+}
+
+// Accepts reports whether the environment may use connection: the bound one,
+// or any other while no engine was reached. Resources are created only after
+// the engine's identity is recorded, so until then there are none to lose
+// (ADR 0004 A3).
+func (b Binding) Accepts(connection Connection) bool {
+	return b.Engine == nil || b.Connection.Equal(connection)
+}
