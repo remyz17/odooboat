@@ -45,7 +45,7 @@ runtimeConnections:
     context: default
 ```
 
-`context` is a name listed by `docker context ls`; with Docker Desktop it is usually `desktop-linux`. You can give `socket: unix:///path/to/docker.sock` instead.
+`context` is a name listed by `docker context ls`; with Docker Desktop it is usually `desktop-linux`. You can give `socket: /path/to/docker.sock` instead.
 
 **2. Define the project.** In your project directory, `odooboat init` creates a minimal `odooboat.yaml`. Complete it with your Odoo source, your addons and a database:
 

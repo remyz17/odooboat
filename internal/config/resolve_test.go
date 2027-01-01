@@ -77,7 +77,7 @@ func TestResolveDefaultEnvironment(t *testing.T) {
 	}
 	// The user document authors the socket, so it resolves against the user
 	// document's directory, not the project's.
-	if want := filepath.Join(root, "sockets", "docker.sock"); cfg.RuntimeConnection.Socket != want {
+	if want := "unix://" + filepath.Join(root, "sockets", "docker.sock"); cfg.RuntimeConnection.Socket != want {
 		t.Errorf("socket = %q, want %q", cfg.RuntimeConnection.Socket, want)
 	}
 	if want := []string{"requests", "pandas"}; !reflect.DeepEqual(cfg.PythonPackages, want) {

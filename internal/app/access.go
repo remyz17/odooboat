@@ -46,6 +46,11 @@ func (s WorkspaceService) observeBinding(sel Selector) (observedBinding, error) 
 	}
 	o.state, o.workspaceID = inspection.State, inspection.State.Workspace.ID
 	o.binding, o.bound = inspection.State.Environments[o.cfg.EnvironmentName]
+	// Bound to a connection that never reached an engine, then corrected:
+	// nothing was started, and the next up binds to the new one.
+	if o.binding.Engine == nil && !o.binding.Connection.Equal(connectionSnapshot(o.cfg.RuntimeConnection)) {
+		o.bound = false
+	}
 	return o, nil
 }
 

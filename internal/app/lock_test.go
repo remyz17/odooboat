@@ -140,6 +140,72 @@ func TestVerifyRuntimeUnavailableRecordsNothing(t *testing.T) {
 	}
 }
 
+// A connection that never reached an engine holds nothing: correcting it
+// must not leave the environment bound to the wrong one.
+func TestBindingFollowsConnectionUntilAnEngineIsReached(t *testing.T) {
+	connector := &fakeConnector{err: runtime.NewConnectionError(runtime.ErrUnavailable, "local", "unix:///x.sock", "down", "")}
+	service, selector, stateFile := verifyFixture(t, connector)
+	ctx := context.Background()
+	if _, err := service.VerifyEnvironment(ctx, failFast(selector)); !errors.Is(err, ErrRuntimeUnavailable) {
+		t.Fatalf("err = %v, want ErrRuntimeUnavailable", err)
+	}
+	before, _, _ := statefile.New().Load(stateFile)
+
+	connector.err, connector.engine = nil, identityEngine("engine-a")
+	alternate := "alternate"
+	corrected := selector
+	corrected.Patch.RuntimeConnection = &alternate
+	if status, err := service.Status(ctx, StatusRequest{Selector: corrected}); err != nil || connector.calls != 1 {
+		t.Fatalf("status = %+v, %v after %d connections, want nothing started and no connection", status, err, connector.calls)
+	}
+	result, err := service.VerifyEnvironment(ctx, failFast(corrected))
+	if err != nil || !result.IdentityRecorded {
+		t.Fatalf("verify = %+v, %v", result, err)
+	}
+	value, _, _ := statefile.New().Load(stateFile)
+	binding := value.Environments["default"]
+	if binding.ID != before.Environments["default"].ID || binding.Connection.Alias != alternate || binding.Engine == nil {
+		t.Fatalf("binding = %+v, before = %+v", binding, before.Environments["default"])
+	}
+	if _, err := service.VerifyEnvironment(ctx, failFast(selector)); !errors.Is(err, workspace.ErrBindingConflict) {
+		t.Fatalf("err = %v, want ErrBindingConflict", err)
+	}
+}
+
+// reboundConnector changes the connection while the first one connects, as
+// another command would between the lock and the identity's record.
+type reboundConnector struct {
+	*fakeConnector
+	rebind func()
+}
+
+func (c *reboundConnector) Connect(ctx context.Context, loc runtime.Locator) (runtime.Engine, error) {
+	c.rebind()
+	return c.fakeConnector.Connect(ctx, loc)
+}
+
+func TestVerifyRecordsNothingOnAConnectionItDidNotUse(t *testing.T) {
+	selector, root := statefulSelector(t)
+	store := statefile.New()
+	connector := &reboundConnector{fakeConnector: &fakeConnector{engine: identityEngine("engine-a")}}
+	service := NewWorkspaceService(store, store, connector, "test")
+	alternate := "alternate"
+	other := selector
+	other.Patch.RuntimeConnection = &alternate
+	connector.rebind = func() {
+		if _, err := service.BindEnvironment(context.Background(), EnvironmentBindRequest{Selector: other}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := service.VerifyEnvironment(context.Background(), failFast(selector)); !errors.Is(err, workspace.ErrBindingConflict) {
+		t.Fatalf("err = %v, want ErrBindingConflict", err)
+	}
+	value, _, _ := store.Load(filepath.Join(root, ".odooboat", "state.json"))
+	if binding := value.Environments["default"]; binding.Connection.Alias != alternate || binding.Engine != nil {
+		t.Fatalf("binding = %+v", binding)
+	}
+}
+
 func TestVerifyFailsFastWhenEnvironmentIsLocked(t *testing.T) {
 	connector := &fakeConnector{engine: identityEngine("engine-a")}
 	service, selector, stateFile := verifyFixture(t, connector)

@@ -154,8 +154,7 @@ func verifyBinding(inspection workspace.Inspection, name, id string, desired wor
 		return workspace.Binding{}, fmt.Errorf("%w: environment %q changed identity (%s -> %s) before it was locked; retry",
 			workspace.ErrBindingConflict, name, id, binding.ID)
 	case !binding.Connection.Equal(desired):
-		return workspace.Binding{}, fmt.Errorf("%w: environment %q is bound to %q, desired %q",
-			workspace.ErrBindingConflict, name, binding.Connection.Alias, desired.Alias)
+		return workspace.Binding{}, connectionConflict(name, binding, desired)
 	}
 	return binding, nil
 }
@@ -185,7 +184,9 @@ func (s WorkspaceService) checkEngine(location workspace.Location, name string, 
 
 	value, err := s.store.Mutate(location, func(current workspace.State, exists bool) (workspace.State, bool, error) {
 		stored, ok := current.Environments[name]
-		if !exists || !ok || stored.ID != binding.ID {
+		// The connection too: another command may have corrected it since,
+		// and this engine is not the one it reaches.
+		if !exists || !ok || stored.ID != binding.ID || !stored.Connection.Equal(binding.Connection) {
 			return workspace.State{}, false, fmt.Errorf("%w: environment %q changed while locked; retry",
 				workspace.ErrBindingConflict, name)
 		}

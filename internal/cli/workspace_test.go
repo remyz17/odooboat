@@ -61,6 +61,26 @@ func TestWorkspaceAndEnvironmentCommands(t *testing.T) {
 		t.Fatalf("second bind = %s, %v", second.stdout, second.err)
 	}
 
+	// As a command that reached the engine records it.
+	statePath := filepath.Join(root, ".odooboat", "state.json")
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state workspace.State
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	binding := state.Environments["default"]
+	binding.Engine = &workspace.EngineRecord{Source: "docker.info.id", Value: "engine-a"}
+	state.Environments["default"] = binding
+	if data, err = json.Marshal(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	conflictArgs := append(append([]string{}, base...), "environment", "bind", "--runtime-connection", "other")
 	conflict := execute(t, root, conflictArgs...)
 	if !errors.Is(conflict.err, workspace.ErrBindingConflict) || ExitCode(conflict.err) != ExitState {

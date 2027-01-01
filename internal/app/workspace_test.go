@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/remyz17/odooboat/internal/config"
@@ -29,7 +30,7 @@ func statefulSelector(t *testing.T) (Selector, string) {
 
 func TestWorkspaceAndEnvironmentLifecycle(t *testing.T) {
 	selector, root := statefulSelector(t)
-	service := NewWorkspaceService(statefile.New(), statefile.New(), runtime.Connectors{}, "test")
+	service := NewWorkspaceService(statefile.New(), statefile.New(), &fakeConnector{engine: identityEngine("engine-a")}, "test")
 	ctx := context.Background()
 
 	show, err := service.Show(ctx, WorkspaceShowRequest{Selector: selector})
@@ -53,12 +54,22 @@ func TestWorkspaceAndEnvironmentLifecycle(t *testing.T) {
 		t.Fatalf("second bind = %+v, %v", second, err)
 	}
 
+	// Once an engine was reached, its resources may exist: the connection
+	// is settled.
+	if _, err := service.VerifyEnvironment(ctx, failFast(selector)); err != nil {
+		t.Fatal(err)
+	}
 	alternate := "alternate"
 	conflicting := selector
 	conflicting.Patch.RuntimeConnection = &alternate
 	_, err = service.BindEnvironment(ctx, EnvironmentBindRequest{Selector: conflicting})
 	if !errors.Is(err, workspace.ErrBindingConflict) {
 		t.Fatalf("conflict error = %v", err)
+	}
+	for _, want := range []string{`"local" (docker context default)`, `"alternate" (podman context machine)`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("conflict error = %v, want it to name %q", err, want)
+		}
 	}
 	after, err := service.ShowEnvironment(ctx, EnvironmentShowRequest{Selector: conflicting})
 	if err != nil || !after.Bound || after.Matches == nil || *after.Matches {

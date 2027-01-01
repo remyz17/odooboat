@@ -118,9 +118,13 @@ func (s WorkspaceService) ensureBinding(location workspace.Location, name string
 		}
 
 		if binding, ok := current.Environments[name]; ok {
+			if !binding.Accepts(desired) {
+				return workspace.State{}, false, connectionConflict(name, binding, desired)
+			}
 			if !binding.Connection.Equal(desired) {
-				return workspace.State{}, false, fmt.Errorf("%w: environment %q is bound to %q, desired %q",
-					workspace.ErrBindingConflict, name, binding.Connection.Alias, desired.Alias)
+				binding.Connection = desired
+				current.Environments[name] = binding
+				changed = true
 			}
 			return current, changed, nil
 		}
@@ -136,6 +140,12 @@ func (s WorkspaceService) ensureBinding(location workspace.Location, name string
 		return workspace.State{}, workspace.Binding{}, false, err
 	}
 	return value, value.Environments[name], created, nil
+}
+
+func connectionConflict(name string, binding workspace.Binding, desired workspace.Connection) error {
+	return WithHint(fmt.Errorf("%w: environment %q is bound to %s, but the configuration selects %s",
+		workspace.ErrBindingConflict, name, binding.Connection, desired),
+		"its containers and data are on the bound connection: select that one again, or use another environment")
 }
 
 func connectionSnapshot(value config.ResolvedRuntimeConnection) workspace.Connection {
