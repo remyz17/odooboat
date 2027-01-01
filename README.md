@@ -102,7 +102,7 @@ odooboat module uninstall sale_custom
 odooboat module test sale_custom
 ```
 
-`module test` installs the modules on a new database, runs their tests and drops it, while Odoo keeps running. Select tests with `--tags`, in the syntax of Odoo's `--test-tags`, or use `--database` to test on an existing database. Tests that need a browser are skipped, and the result lists them.
+`module test` installs the modules on a new database, runs their tests and drops it, while Odoo keeps running. Select tests with `--tags`, in the syntax of Odoo's `--test-tags`, or use `--database` to test on an existing database. Tests that need a browser are skipped, and the result lists them. The command fails when no test ran.
 
 ### Databases
 

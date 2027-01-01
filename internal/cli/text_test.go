@@ -370,7 +370,7 @@ func TestModuleTestText(t *testing.T) {
 		Messages: []app.ModuleMessage{
 			{Level: "error", Logger: "odoo.addons.sale_custom.models", Module: "sale_custom", Message: "logged by a test", Count: 1},
 			{Level: "warning", Logger: "odoo.addons.mail", Module: "mail", Message: "deprecated", Count: 4}}}
-	noTests := app.ModuleTestResult{Environment: "dev", Database: "demo", OK: true, URL: "http://127.0.0.1:54321",
+	noTests := app.ModuleTestResult{Environment: "dev", Database: "demo", URL: "http://127.0.0.1:54321",
 		Modules:  []app.ModuleTestReport{{Name: "sale_custom", Requested: true, State: "installed"}},
 		Warnings: []string{"no test ran for module sale_custom", `database "demo" was updated by the test run`}}
 	loadError := app.ModuleTestResult{Environment: "dev", Database: "ob-test-4f2a9c01", Throwaway: true,

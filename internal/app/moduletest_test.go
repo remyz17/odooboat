@@ -199,7 +199,8 @@ func TestModuleTestNoMatch(t *testing.T) {
 		t.Fatalf("err = %v, result = %+v", err, result)
 	}
 	result, err = f.test(context.Background(), ModuleTestRequest{Modules: []string{"crm"}})
-	if err != nil || !result.OK || !slices.Equal(result.Warnings, []string{"no test ran for module crm"}) {
+	if !errors.Is(err, ErrTests) || !strings.HasSuffix(err.Error(), ": no test ran") || result.OK ||
+		!slices.Equal(result.Warnings, []string{"no test ran for module crm"}) {
 		t.Fatalf("err = %v, result = %+v", err, result)
 	}
 }

@@ -368,9 +368,12 @@ func applyTestReport(result *ModuleTestResult, out jobOutput, tags string) (bool
 		return !report.Unfinished, fmt.Errorf("%w: %s", ErrTests, describeFailures(report.Totals))
 	case !report.OK:
 		return !report.Unfinished, fmt.Errorf("%w: module test failed (exit %d)", ErrModule, out.ExitCode)
-	case tags != "" && report.Totals.none():
+	case report.Totals.none(): // nothing was tested, so nothing passed
 		result.OK = false
-		return !report.Unfinished, fmt.Errorf("%w: no test matched %s", ErrTests, tags)
+		if tags != "" {
+			return !report.Unfinished, fmt.Errorf("%w: no test matched %s", ErrTests, tags)
+		}
+		return !report.Unfinished, fmt.Errorf("%w: no test ran", ErrTests)
 	}
 	return !report.Unfinished, nil
 }

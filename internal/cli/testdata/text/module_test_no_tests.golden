@@ -1,4 +1,4 @@
-demo  ✓ tests passed
+demo  ✗ test run failed
   url           http://127.0.0.1:54321
   sale_custom   no tests
   ⚠ no test ran for module sale_custom
