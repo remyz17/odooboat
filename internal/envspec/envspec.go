@@ -5,7 +5,6 @@
 package envspec
 
 import (
-	"archive/tar"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -127,21 +126,12 @@ type Volume struct {
 	PostgresMajor int
 }
 
-// File is copied into a created container before it starts.
-type File struct {
-	Dir     string
-	Name    string
-	Mode    int64
-	Content []byte
-}
-
 type Container struct {
 	Role runtime.Role
 	Spec runtime.ContainerSpec
 	// Hash is odooboat.spec: what the container runs, excluding labels that
 	// change without changing it (ADR 0009 §4).
-	Hash  string
-	Files []File
+	Hash string
 }
 
 // Desired is the complete set of resources of a running environment, in
@@ -232,11 +222,13 @@ func New(in Inputs) (Desired, error) {
 			odoo.Mounts = append(odoo.Mounts, runtime.Mount{Kind: runtime.MountBind, Source: addon.Path, Target: path.Join(AddonsDir, addon.Name), ReadOnly: true})
 		}
 	}
-	d.Odoo = Container{Role: runtime.RoleOdoo, Spec: odoo,
-		Files: []File{{Dir: RunDir, Name: ConfFile, Mode: 0o640, Content: conf}}}
+	// The container's user reads it, so its mode can stay 0640: it holds
+	// passwords (ADR 0009 §3).
+	odoo.Files = []runtime.File{{Dir: RunDir, Name: ConfFile, Mode: 0o640, Content: conf}}
+	d.Odoo = Container{Role: runtime.RoleOdoo, Spec: odoo}
 
 	for _, c := range []*Container{&d.Postgres, &d.Odoo} {
-		c.Hash = specHash(c.Spec, c.Files)
+		c.Hash = specHash(c.Spec)
 		if c.Spec.Labels, err = labels(runtime.ResourceContainer, c.Role, c.Hash, 0); err != nil {
 			return Desired{}, err
 		}
@@ -274,7 +266,7 @@ func ownership(id Identity, role runtime.Role, spec string, postgresMajor int) r
 	}
 }
 
-// JobCmd runs a helper command, module or test, on the request copied with
+// JobCmd runs a helper command, module or test, on the request placed in
 // the job (ADR 0013 §5, ADR 0014 §4).
 func JobCmd(command string) []string {
 	return []string{"python", "-I", HelperPath, command, "--config", path.Join(RunDir, ConfFile),
@@ -297,10 +289,10 @@ func (d Desired) Job(command, operationID, database string, request []byte) (Con
 	spec := runtime.ContainerSpec{
 		Name: name, Image: odoo.Image, User: odoo.User, Network: odoo.Network,
 		Env: slices.Clone(odoo.Env), Mounts: slices.Clone(odoo.Mounts), Cmd: JobCmd(command),
+		Files: append(slices.Clone(odoo.Files), runtime.File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request}),
 	}
-	files := append(slices.Clone(d.Odoo.Files), File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request})
-	job := Container{Role: runtime.RoleJob, Spec: spec, Files: files}
-	job.Hash = specHash(job.Spec, job.Files)
+	job := Container{Role: runtime.RoleJob, Spec: spec}
+	job.Hash = specHash(job.Spec)
 	owner := ownership(id, runtime.RoleJob, job.Hash, 0)
 	owner.Database = database
 	if job.Spec.Labels, err = owner.Labels(runtime.ResourceContainer); err != nil {
@@ -318,7 +310,7 @@ func (d Desired) NeedsBindMounts() bool {
 // specHash is the SHA-256 of the canonical JSON of what a container runs.
 // Labels are excluded: the operation UUID and informational keys change
 // without changing the container.
-func specHash(spec runtime.ContainerSpec, files []File) string {
+func specHash(spec runtime.ContainerSpec) string {
 	type file struct {
 		Dir, Name string
 		Mode      int64
@@ -335,7 +327,7 @@ func specHash(spec runtime.ContainerSpec, files []File) string {
 		Files   []file                `json:"files"`
 	}{Image: spec.Image, User: spec.User, Env: spec.Env, Cmd: spec.Cmd, Network: spec.Network,
 		Mounts: spec.Mounts, Ports: spec.Ports, Files: []file{}}
-	for _, f := range files {
+	for _, f := range spec.Files {
 		sum := sha256.Sum256(f.Content)
 		canonical.Files = append(canonical.Files, file{f.Dir, f.Name, f.Mode, hex.EncodeToString(sum[:])})
 	}
@@ -394,24 +386,4 @@ func OdooConf(cfg config.ResolvedConfig, postgresHost, masterPassword string, co
 		fmt.Fprintf(&out, "%s = %s\n", line[0], line[1])
 	}
 	return out.Bytes(), warnings
-}
-
-// Archive packs files for CopyToContainer. The adapter gives them to the
-// container's user, so the mode can stay 0640 although odoo.conf holds
-// passwords (ADR 0009 §3).
-func Archive(files []File) ([]byte, error) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	for _, f := range files {
-		if err := tw.WriteHeader(&tar.Header{Name: f.Name, Mode: f.Mode, Size: int64(len(f.Content)), Typeflag: tar.TypeReg, Format: tar.FormatPAX}); err != nil {
-			return nil, err
-		}
-		if _, err := tw.Write(f.Content); err != nil {
-			return nil, err
-		}
-	}
-	if err := tw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }

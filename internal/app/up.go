@@ -197,7 +197,7 @@ func (s WorkspaceService) up(ctx context.Context, env LockedEnvironment, pull bo
 	required := []runtime.Capability{
 		runtime.CapImageBuild, runtime.CapImageNoImplicitPull, runtime.CapLabelsContainer, runtime.CapLabelsVolume,
 		runtime.CapLabelsNetwork, runtime.CapNetworkPrivate, runtime.CapNetworkNames, runtime.CapVolumePersistent,
-		runtime.CapContainerCopy, runtime.CapPortPublish, runtime.CapContainerExitStatus,
+		runtime.CapContainerFiles, runtime.CapPortPublish, runtime.CapContainerExitStatus,
 	}
 	if needsBindMounts(cfg) {
 		required = append(required, runtime.CapMountBind)
@@ -623,8 +623,8 @@ func planUp(d envspec.Desired, o observed, id envspec.Identity) ([]step, error) 
 		}
 		s.existing = existing.ID
 		switch {
-		// One that never started may lack its files: the copy failed, or the
-		// process was killed before it. It holds no data.
+		// One that never started may lack its files: the process was killed
+		// while it was created. It holds no data.
 		case ownership.Spec != c.Hash, existing.State == runtime.ContainerOther, existing.State == runtime.ContainerCreated:
 			s.action = ActionReplaced
 		case existing.State == runtime.ContainerRunning:
@@ -701,15 +701,6 @@ func applyStep(ctx context.Context, e lifecycleEngine, s step) error {
 	id, err := e.containers.CreateContainer(ctx, s.container.Spec)
 	if err != nil {
 		return err
-	}
-	if len(s.container.Files) > 0 {
-		archive, err := envspec.Archive(s.container.Files)
-		if err != nil {
-			return err
-		}
-		if err := e.containers.CopyToContainer(ctx, id, s.container.Files[0].Dir, bytes.NewReader(archive)); err != nil {
-			return err
-		}
 	}
 	return startContainer(ctx, e.containers, id, s.container.Spec.Ports)
 }

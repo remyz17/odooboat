@@ -1,11 +1,9 @@
 package envspec
 
 import (
-	"archive/tar"
 	"bytes"
 	"encoding/json"
 	"flag"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -70,7 +68,7 @@ func golden(t *testing.T, name string, got []byte) {
 
 func TestDesiredGolden(t *testing.T) {
 	d := mustNew(t, inputs())
-	golden(t, "odoo.conf", d.Odoo.Files[0].Content)
+	golden(t, "odoo.conf", d.Odoo.Spec.Files[0].Content)
 	view := map[string]any{"network": d.Network, "volumes": d.Volumes, "postgres": d.Postgres.Spec, "odoo": d.Odoo.Spec,
 		"postgresHash": d.Postgres.Hash, "odooHash": d.Odoo.Hash, "warnings": d.Warnings}
 	encoded, err := json.MarshalIndent(view, "", "  ")
@@ -154,7 +152,7 @@ func TestEmbeddedSourcesAreNotMounted(t *testing.T) {
 	if d.NeedsBindMounts() {
 		t.Fatalf("embedded environment needs bind mounts: %+v", d.Odoo.Spec.Mounts)
 	}
-	conf := string(d.Odoo.Files[0].Content)
+	conf := string(d.Odoo.Spec.Files[0].Content)
 	if !strings.Contains(conf, "addons_path = /opt/odoo/community/addons,/opt/odoo/community/odoo/addons\n") {
 		t.Fatalf("addons_path without enterprise:\n%s", conf)
 	}
@@ -165,25 +163,8 @@ func TestWarnings(t *testing.T) {
 	in.Configured, in.MasterPassword = false, ""
 	in.Config.Odoo.Options = map[string]string{"workers": "2"}
 	d := mustNew(t, in)
-	if len(d.Warnings) != 2 || strings.Contains(string(d.Odoo.Files[0].Content), "admin_passwd") {
-		t.Fatalf("warnings = %q\n%s", d.Warnings, d.Odoo.Files[0].Content)
-	}
-}
-
-func TestArchive(t *testing.T) {
-	d := mustNew(t, inputs())
-	data, err := Archive(d.Odoo.Files)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr := tar.NewReader(bytes.NewReader(data))
-	header, err := tr.Next()
-	if err != nil {
-		t.Fatal(err)
-	}
-	content, _ := io.ReadAll(tr)
-	if header.Name != ConfFile || header.Mode != 0o640 || header.Uid != 0 || header.Gid != 0 || !bytes.Equal(content, d.Odoo.Files[0].Content) {
-		t.Fatalf("header %+v", header)
+	if len(d.Warnings) != 2 || strings.Contains(string(d.Odoo.Spec.Files[0].Content), "admin_passwd") {
+		t.Fatalf("warnings = %q\n%s", d.Warnings, d.Odoo.Spec.Files[0].Content)
 	}
 }
 
@@ -234,9 +215,9 @@ func TestJob(t *testing.T) {
 	if claim.Ownership.EnvironmentID != inputs().Identity.EnvironmentID || claim.Ownership.WorkspaceID != inputs().Identity.WorkspaceID {
 		t.Errorf("claim ids = %+v", claim.Ownership)
 	}
-	if len(job.Files) != 2 || !reflect.DeepEqual(job.Files[0], d.Odoo.Files[0]) ||
-		!reflect.DeepEqual(job.Files[1], File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request}) {
-		t.Errorf("files = %+v", job.Files)
+	if len(job.Spec.Files) != 2 || !reflect.DeepEqual(job.Spec.Files[0], d.Odoo.Spec.Files[0]) ||
+		!reflect.DeepEqual(job.Spec.Files[1], runtime.File{Dir: RunDir, Name: RequestFile, Mode: 0o640, Content: request}) {
+		t.Errorf("files = %+v", job.Spec.Files)
 	}
 	other, err := d.Job("module", op, "demo", []byte(`{"protocol":2}`))
 	if err != nil || other.Hash == job.Hash {
@@ -250,7 +231,7 @@ func TestJob(t *testing.T) {
 	if !reflect.DeepEqual(test.Spec.Cmd, wantCmd) {
 		t.Errorf("test cmd = %v", test.Spec.Cmd)
 	}
-	if d.Odoo.Hash != odooHash || len(d.Odoo.Files) != 1 {
+	if d.Odoo.Hash != odooHash || len(d.Odoo.Spec.Files) != 1 {
 		t.Errorf("Job changed the odoo container")
 	}
 }

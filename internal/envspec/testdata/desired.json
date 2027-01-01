@@ -68,6 +68,14 @@
         "hostIP": "127.0.0.1",
         "hostPort": 0
       }
+    ],
+    "Files": [
+      {
+        "Dir": "/opt/odooboat/run",
+        "Name": "odoo.conf",
+        "Mode": 416,
+        "Content": "OyBHZW5lcmF0ZWQgYnkgb2Rvb2JvYXQgKEFEUiAwMDA5IMKnMykuIENoYW5nZXMgYXJlIG92ZXJ3cml0dGVuLgpbb3B0aW9uc10KZGJfaG9zdCA9IG9iLWFjbWUtZGVmYXVsdC1wb3N0Z3Jlcy0zZjlhMmMxZQpkYl9wb3J0ID0gNTQzMgpkYl91c2VyID0gb2RvbwpkYl9wYXNzd29yZCA9IG9kb28KZGJfdGVtcGxhdGUgPSBvZG9vYm9hdF90ZW1wbGF0ZQpkYXRhX2RpciA9IC92YXIvbGliL29kb28KYWRkb25zX3BhdGggPSAvb3B0L29kb28vY29tbXVuaXR5L2FkZG9ucywvb3B0L29kb28vY29tbXVuaXR5L29kb28vYWRkb25zLC9vcHQvb2Rvby9lbnRlcnByaXNlLC9vcHQvb2Rvb2JvYXQvYWRkb25zL2NvcmUKaHR0cF9pbnRlcmZhY2UgPSAwLjAuMC4wCmh0dHBfcG9ydCA9IDgwNjkKYWRtaW5fcGFzc3dkID0gczNjcmV0CmxpbWl0X3RpbWVfY3B1ID0gMTIwCndvcmtlcnMgPSAwCg=="
+      }
     ]
   },
   "odooHash": "sha256:30c8f0f010d5f2121b61b66b2ab5e88ff287265087dd25e484f72f4db0b78741",
@@ -102,7 +110,8 @@
         "readOnly": false
       }
     ],
-    "Ports": null
+    "Ports": null,
+    "Files": null
   },
   "postgresHash": "sha256:31016772a13e26493ea5040e5e15404e777d1a00205aa97d6b78e6b158c44dd9",
   "volumes": [

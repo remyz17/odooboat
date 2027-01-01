@@ -1,7 +1,6 @@
 package app
 
 import (
-	"archive/tar"
 	"context"
 	"errors"
 	"fmt"
@@ -83,7 +82,7 @@ var lifecycleCapabilities = runtime.Capabilities{
 	runtime.CapEngineIdentity, runtime.CapImageBuild, runtime.CapImagePull, runtime.CapImageNoImplicitPull,
 	runtime.CapLabelsContainer, runtime.CapLabelsVolume, runtime.CapLabelsNetwork, runtime.CapLabelsFilter,
 	runtime.CapNetworkPrivate, runtime.CapNetworkNames, runtime.CapVolumePersistent, runtime.CapMountBind,
-	runtime.CapContainerExitStatus, runtime.CapContainerCopy, runtime.CapPortPublish, runtime.CapPortPublishFixed,
+	runtime.CapContainerExitStatus, runtime.CapContainerFiles, runtime.CapPortPublish, runtime.CapPortPublishFixed,
 }
 
 // accessCapabilities adds what logs and sessions need (ADR 0010 §8).
@@ -168,6 +167,10 @@ func (e *resourceEngine) CreateContainer(_ context.Context, spec runtime.Contain
 	if _, ok := e.images[spec.Image]; !ok {
 		return "", fmt.Errorf("%w: %s", runtime.ErrImageNotFound, spec.Image)
 	}
+	// Files that cannot be placed leave no container (ADR 0005 A6.2).
+	if err := e.injected("copy"); err != nil && len(spec.Files) > 0 {
+		return "", err
+	}
 	e.nextID++
 	id := fmt.Sprintf("c%d", e.nextID)
 	var ports []runtime.PortBinding
@@ -183,30 +186,13 @@ func (e *resourceEngine) CreateContainer(_ context.Context, spec runtime.Contain
 		e.specs = map[string]runtime.ContainerSpec{}
 	}
 	e.specs[id] = spec
-	e.record("create %s", spec.Name)
-	return id, nil
-}
-
-func (e *resourceEngine) CopyToContainer(_ context.Context, id, dir string, archive io.Reader) error {
-	if err := e.injected("copy"); err != nil {
-		return err
-	}
-	tr := tar.NewReader(archive)
 	files := map[string][]byte{}
-	for {
-		header, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		data, _ := io.ReadAll(tr)
-		files[dir+"/"+header.Name] = data
+	for _, file := range spec.Files {
+		files[file.Dir+"/"+file.Name] = file.Content
 	}
 	e.copied[id] = files
-	e.record("copy %s", e.byID(id).Name)
-	return nil
+	e.record("create %s", spec.Name)
+	return id, nil
 }
 
 func (e *resourceEngine) StartContainer(_ context.Context, id string) error {
@@ -475,7 +461,7 @@ func TestUpCreatesWaitsThenKeeps(t *testing.T) {
 		"create volume " + f.name(first, runtime.RolePostgresData),
 		"create volume " + f.name(first, runtime.RoleOdooData),
 		"create " + postgres, "start " + postgres,
-		"create " + odoo, "copy " + odoo, "start " + odoo,
+		"create " + odoo, "start " + odoo,
 	}
 	if !slices.Equal(f.engine.calls, want) {
 		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(f.engine.calls, "\n"), strings.Join(want, "\n"))
@@ -669,57 +655,50 @@ func TestUpWaitsThroughPassingErrors(t *testing.T) {
 
 func TestUpRequiresCapabilitiesBeforeBuilding(t *testing.T) {
 	engine := newResourceEngine(t)
-	engine.capabilities = slices.DeleteFunc(slices.Clone(lifecycleCapabilities), func(c runtime.Capability) bool { return c == runtime.CapContainerCopy })
+	engine.capabilities = slices.DeleteFunc(slices.Clone(lifecycleCapabilities), func(c runtime.Capability) bool { return c == runtime.CapContainerFiles })
 	_, err := newLifecycle(t, engine, "").up(false)
-	if !errors.Is(err, ErrRuntimeUnsupported) || !strings.Contains(err.Error(), "container.copy") || engine.builds != 0 {
+	if !errors.Is(err, ErrRuntimeUnsupported) || !strings.Contains(err.Error(), "container.files") || engine.builds != 0 {
 		t.Fatalf("err = %v (builds %d)", err, engine.builds)
 	}
 }
 
 const fixedPort = "environments:\n  default:\n    httpPort: 18069\n"
 
-// A container that never started may lack its files: the copy failed, or the
-// process was killed before it.
+// A container that never started may lack its files: the process was killed
+// while it was created.
 func TestUpReplacesAContainerThatNeverStarted(t *testing.T) {
-	for _, failing := range []string{"copy", "start"} {
-		t.Run(failing, func(t *testing.T) {
-			engine := newResourceEngine(t)
-			f := newLifecycle(t, engine, "")
-			f.mustUp()
-			if _, err := f.service.Down(context.Background(), DownRequest{Selector: f.selector, Wait: WaitOptions{Policy: WaitFailFast}}); err != nil {
-				t.Fatal(err)
-			}
-			odoo := func() *runtime.ContainerInfo {
-				for _, c := range engine.containers {
-					if runtime.DecodeOwnership(runtime.ResourceContainer, c.Labels).Ownership.Role == runtime.RoleOdoo {
-						return c
-					}
-				}
-				return nil
-			}
-			if failing == "copy" {
-				engine.failures = map[string]error{"copy": errors.New("connection lost")}
-			} else {
-				engine.startFails = runtime.RoleOdoo // e.g. its host port is in use
-			}
-			if _, err := f.up(false); err == nil {
-				t.Fatal("up succeeded")
-			}
-			left := odoo()
-			if left == nil || left.State != runtime.ContainerCreated {
-				t.Fatalf("left = %+v, want a created container", left)
-			}
-			engine.failures, engine.startFails = nil, ""
-			result := f.mustUp()
-			now := odoo()
-			if got := actions(result)[runtime.RoleOdoo]; got != ActionReplaced || now.ID == left.ID {
-				t.Errorf("odoo %s, container %s then %s", got, left.ID, now.ID)
-			}
-			if conf := engine.copied[now.ID][envspec.RunDir+"/"+envspec.ConfFile]; len(conf) == 0 {
-				t.Error("the running container has no odoo.conf")
-			}
-		})
+	engine := newResourceEngine(t)
+	f := newLifecycle(t, engine, "")
+	odoo := engine.containers[f.name(f.mustUp(), runtime.RoleOdoo)]
+	check := func(t *testing.T, left string) {
+		t.Helper()
+		result := f.mustUp()
+		now := engine.containers[odoo.Name]
+		if got := actions(result)[runtime.RoleOdoo]; got != ActionReplaced || now.ID == left {
+			t.Errorf("odoo %s, container %s then %s", got, left, now.ID)
+		}
+		if conf := engine.copied[now.ID][envspec.RunDir+"/"+envspec.ConfFile]; len(conf) == 0 {
+			t.Error("the running container has no odoo.conf")
+		}
 	}
+	t.Run("killed before its files", func(t *testing.T) {
+		odoo.State = runtime.ContainerCreated
+		delete(engine.copied, odoo.ID)
+		check(t, odoo.ID)
+	})
+	t.Run("start refused", func(t *testing.T) {
+		delete(engine.containers, odoo.Name)
+		engine.startFails = runtime.RoleOdoo // e.g. its host port is in use
+		if _, err := f.up(false); err == nil {
+			t.Fatal("up succeeded")
+		}
+		left := engine.containers[odoo.Name]
+		if left == nil || left.State != runtime.ContainerCreated {
+			t.Fatalf("left = %+v, want a created container", left)
+		}
+		engine.startFails = ""
+		check(t, left.ID)
+	})
 }
 
 func TestUpPublishesTheConfiguredPort(t *testing.T) {

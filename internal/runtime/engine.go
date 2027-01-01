@@ -34,9 +34,9 @@ const (
 	CapImageNoImplicitPull Capability = "image.no-implicit-pull"
 	CapImageBuild          Capability = "image.build"
 	CapImagePull           Capability = "image.pull"
-	// CapContainerCopy: a tar archive can be extracted into a created
-	// container before it starts (ADR 0009 §3).
-	CapContainerCopy Capability = "container.copy"
+	// CapContainerFiles: a container starts with the files of its
+	// specification, readable by its user (ADR 0005 A6.2).
+	CapContainerFiles Capability = "container.files"
 	// CapPortPublish: a container port can be published on a host address,
 	// with the engine choosing the port (ADR 0009 §6).
 	CapPortPublish Capability = "port.publish"

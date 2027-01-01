@@ -161,14 +161,10 @@ func (e *Engine) CreateContainer(ctx context.Context, spec runtime.ContainerSpec
 	if err != nil {
 		return "", classify(err, "create container %s", spec.Name)
 	}
-	return result.ID, nil
-}
-
-func (e *Engine) CopyToContainer(ctx context.Context, id, dir string, archive io.Reader) error {
-	if _, err := e.client.CopyToContainer(ctx, id, client.CopyToContainerOptions{DestinationPath: dir, Content: archive, CopyUIDGID: true}); err != nil {
-		return classify(err, "copy into container %s at %s", id, dir)
+	if err := e.placeFiles(ctx, result.ID, spec.Files); err != nil {
+		return "", e.discard(ctx, result.ID, spec.Name, err)
 	}
-	return nil
+	return result.ID, nil
 }
 
 func (e *Engine) StartContainer(ctx context.Context, id string) error {
